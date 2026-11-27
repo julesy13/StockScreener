@@ -676,11 +676,17 @@ a { color: inherit; }
 .pulse-price { font-size: 16px; font-weight: 700; margin: 3px 0 5px; letter-spacing: -0.01em; }
 .brief-kpis { margin-bottom: 16px; }
 .brief { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr) 340px; align-items: start; }
-.brief-side { display: flex; flex-direction: column; gap: 16px; position: sticky; top: 12px; }
+.brief-side {
+  display: flex; flex-direction: column; gap: 16px; position: sticky; top: 12px;
+  /* cap to the viewport so the column scrolls on its own instead of only
+     revealing its bottom once the left column runs out */
+  max-height: calc(100vh - 24px); overflow-y: auto; scrollbar-width: thin;
+}
+.brief-side > * { flex-shrink: 0; }
 .brief .seg { flex-wrap: wrap; margin-bottom: 6px; }
 @media (max-width: 1000px) {
   .brief { grid-template-columns: minmax(0, 1fr); }
-  .brief-side { position: static; }
+  .brief-side { position: static; max-height: none; overflow: visible; }
 }
 .story-list { display: flex; flex-direction: column; }
 .story { display: grid; grid-template-columns: 30px minmax(0, 1fr); gap: 10px; padding: 14px 0; border-top: 1px solid var(--border); }
@@ -718,14 +724,31 @@ a { color: inherit; }
 .mm-row .chip { justify-self: end; }
 
 /* ── Map tab ───────────────────────────────────────────────────────────────── */
-.map-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
-.map-toolbar .seg { flex-wrap: wrap; }
-.map-legend { display: flex; gap: 2px; }
-.map-swatch { min-width: 46px; padding: 4px 6px; text-align: center; font-size: 11.5px; font-weight: 600; color: #fff; border-radius: 3px; }
-.map-panel { background: #0f1219; border: 1px solid var(--border); border-radius: var(--radius); padding: 4px; }
-.map-graph, .map-graph .js-plotly-plot { height: max(560px, calc(100vh - 250px)) !important; }
-.map-foot { display: flex; flex-wrap: wrap; gap: 6px 22px; margin-top: 10px; color: var(--muted); font-size: 12.5px; align-items: center; }
+.map-page { display: flex; flex-direction: column; gap: 12px; }
+.map-head { display: flex; align-items: center; justify-content: space-between; gap: 12px 20px; flex-wrap: wrap; }
+.map-head-left { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; min-width: 0; }
+.map-title { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; margin: 0; white-space: nowrap; }
+.map-summary-wrap { min-height: 26px; display: flex; align-items: center; }
+.map-summary { display: flex; align-items: center; gap: 10px; font-size: 13px; flex-wrap: wrap; }
+.map-sum-name { font-weight: 600; color: var(--text); }
+.map-sum-muted { color: var(--muted); }
+.map-sum-count { color: var(--text); font-variant-numeric: tabular-nums; white-space: pre; }
+.map-sum-count .up { color: var(--up); font-size: 10px; }
+.map-sum-count .down { color: var(--down); font-size: 10px; }
+.map-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.map-controls .seg label { padding: 4px 10px; font-size: 12px; }
+.btn-icon { width: 34px; height: 34px; padding: 0; font-size: 16px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; color: var(--muted); }
+.btn-icon:hover { color: var(--text); }
+.map-panel { background: #0f1219; border: 1px solid var(--border); border-radius: var(--radius); padding: 3px; overflow: hidden; box-shadow: 0 8px 24px rgba(0,0,0,.25); }
+.map-graph, .map-graph .js-plotly-plot { height: max(560px, calc(100vh - 215px)) !important; }
+.map-footer { display: flex; align-items: center; justify-content: space-between; gap: 10px 20px; flex-wrap: wrap; }
+.map-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 0; color: var(--subtle); font-size: 12px; }
+.map-foot > span { display: inline-flex; align-items: center; gap: 6px; }
+.map-foot > span + span::before { content: "·"; margin: 0 10px; color: var(--subtle); }
+.map-key-outline { width: 12px; height: 12px; border: 2px solid var(--amber); border-radius: 2px; }
+.map-legend { display: flex; border-radius: 6px; overflow: hidden; }
+.map-swatch { min-width: 44px; padding: 3px 6px; text-align: center; font-size: 11px; font-weight: 600; color: #fff; font-variant-numeric: tabular-nums; }
 @media (max-width: 700px) {
   .map-graph, .map-graph .js-plotly-plot { height: 70vh !important; min-height: 420px; }
-  .map-swatch { min-width: 36px; font-size: 10.5px; padding: 3px 4px; }
+  .map-swatch { min-width: 34px; font-size: 10px; padding: 3px 3px; }
 }

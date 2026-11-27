@@ -2599,7 +2599,8 @@ MAP_STOPS = [(-1.0, (246, 53, 56)), (-2/3, (191, 64, 69)), (-1/3, (139, 68, 78))
              (0.0, (65, 69, 84)), (1/3, (53, 118, 78)), (2/3, (47, 158, 79)),
              (1.0, (48, 204, 90))]
 MAP_NA_COLOR = "#2a2e39"
-MAP_HEAD_COLOR = {"S": "#15181f", "I": "#1d212a"}
+MAP_HEAD_COLOR = {"S": "#0f1219", "I": "#161a22"}       # header strips
+MAP_HEAD_TEXT  = {"S": "#d5dbe5", "I": "#7d879a"}
 
 
 def _map_color(pct, span):
@@ -2636,47 +2637,51 @@ def _map_fig(df: pd.DataFrame, period: str, size_by: str, highlight: set):
     d["size_"] = 1.0 if size_by == "equal" else d["cap_"]
     total = float(d["size_"].sum()) or 1.0
 
-    ids, labels, parents, values, colors, texts, hovers, fsizes, lcolors, lwidths = ([] for _ in range(10))
+    (ids, labels, parents, values, colors, texts, hovers, fsizes, fcolors,
+     lcolors, lwidths) = ([] for _ in range(11))
 
-    def add(id_, label, parent, value, color, text, hover, fsize, lcolor=BG, lwidth=1):
+    def add(id_, label, parent, value, color, text, hover, fsize, fcolor="#ffffff",
+            lcolor="#0f1219", lwidth=1):
         ids.append(id_); labels.append(label); parents.append(parent); values.append(value)
         colors.append(color); texts.append(text); hovers.append(hover); fsizes.append(fsize)
-        lcolors.append(lcolor); lwidths.append(lwidth)
+        fcolors.append(fcolor); lcolors.append(lcolor); lwidths.append(lwidth)
 
     for sector, sdf in d.groupby("Sector", sort=False):
         s_avg = _wavg(sdf["pct_"], sdf["cap_"])
         up, down = int((sdf["pct_"] > 0).sum()), int((sdf["pct_"] < 0).sum())
-        add(f"S|{sector}", sector, "", 0, MAP_HEAD_COLOR["S"], sector.upper(),
-            f"<b>{sector}</b>  {_map_pct_span(s_avg)}<br>"
+        add(f"S|{sector}", sector, "", 0, MAP_HEAD_COLOR["S"], f"<b>{sector.upper()}</b>",
+            f"<b>{sector}</b>   {_map_pct_span(s_avg)}<br>"
             f"<span style='color:#8d96a8'>{len(sdf)} stocks · {up} up · {down} down · cap-weighted</span>",
-            12)
+            10, MAP_HEAD_TEXT["S"], "#0f1219", 2)
         for industry, idf in sdf.groupby("Industry", sort=False):
             iid = f"I|{sector}|{industry}"
             i_avg = _wavg(idf["pct_"], idf["cap_"])
             peers = idf.sort_values("cap_", ascending=False)
             add(iid, industry, f"S|{sector}", 0, MAP_HEAD_COLOR["I"], industry,
-                f"<b>{industry}</b>  {_map_pct_span(i_avg)}<br>"
-                f"<span style='color:#8d96a8'>{sector} · {len(idf)} stocks</span>", 10)
+                f"<b>{industry}</b>   {_map_pct_span(i_avg)}<br>"
+                f"<span style='color:#8d96a8'>{sector} · {len(idf)} stocks</span>",
+                8.5, MAP_HEAD_TEXT["I"])
             peer_rows = peers.head(10)
             for r in peers.itertuples():
                 share = r.size_ / total
                 pct = r.pct_
-                lines = [f"<span style='{'font-weight:700;color:#ffffff' if p.Ticker == r.Ticker else 'color:#c9d1dc'}'>"
-                         f"{p.Ticker:<6}</span>  {_map_pct_span(p.pct_)}"
-                         for p in peer_rows.itertuples()]
+                lines = [(f"<b>{p.Ticker}</b>" if p.Ticker == r.Ticker
+                          else f"<span style='color:#c9d1dc'>{p.Ticker}</span>")
+                         + f"   {_map_pct_span(p.pct_)}" for p in peer_rows.itertuples()]
                 more = f"<br><span style='color:#5f687a'>+{len(peers) - 10} more</span>" if len(peers) > 10 else ""
-                hover = (f"<b style='font-size:15px'>{r.Ticker}</b>  {r.Company}<br>"
-                         f"<span style='font-size:18px'>{_map_pct_span(pct)}</span>"
-                         f"  <span style='color:#8d96a8'>{MAP_LABEL.get(period, period)}</span><br>"
-                         f"{_price(r.Price)} · {_large(r.cap_)} cap<br>"
-                         f"<span style='color:#8d96a8'>{industry}</span><br><br>"
-                         f"<b>Industry</b><br>" + "<br>".join(lines) + more +
-                         "<br><br><span style='color:#5f687a'>Click to open Deep Dive</span>")
+                hover = (f"<b style='font-size:15px'>{r.Ticker}</b>   "
+                         f"<span style='color:#8d96a8'>{r.Company}</span><br>"
+                         f"<span style='font-size:20px'><b>{_map_pct_span(pct)}</b></span>"
+                         f"   <span style='color:#8d96a8'>{MAP_LABEL.get(period, period)}</span><br>"
+                         f"{_price(r.Price)}   <span style='color:#8d96a8'>·  {_large(r.cap_)} market cap</span><br>"
+                         f"<br><span style='color:#5f687a;font-size:10.5px'>{industry.upper()}</span><br>"
+                         + "<br>".join(lines) + more +
+                         "<br><br><span style='color:#4f8cff'>Click to open Deep Dive →</span>")
                 mine = r.Ticker in highlight
                 add(f"T|{r.Ticker}", r.Ticker, iid, r.size_, _map_color(pct, span),
                     f"<b>{r.Ticker}</b><br>{pct:+.2f}%" if _ok(pct) else f"<b>{r.Ticker}</b>",
                     hover, max(9, min(42, round((share ** 0.5) * 240))),
-                    AMBER if mine else BG, 3 if mine else 1)
+                    "#ffffff", AMBER if mine else "#0f1219", 2.5 if mine else 1)
 
     fig = go.Figure(go.Treemap(
         ids=ids, labels=labels, parents=parents, values=values,
@@ -2684,18 +2689,17 @@ def _map_fig(df: pd.DataFrame, period: str, size_by: str, highlight: set):
         text=texts, texttemplate="%{text}", textposition="middle center",
         customdata=hovers, hovertemplate="%{customdata}<extra></extra>",
         marker=dict(colors=colors, line=dict(color=lcolors, width=lwidths),
-                    pad=dict(t=16, l=1, r=1, b=1)),
-        textfont=dict(family=FONT, color="#ffffff", size=fsizes),
+                    pad=dict(t=13, l=0, r=0, b=0)),
+        textfont=dict(family=FONT, color=fcolors, size=fsizes),
         tiling=dict(pad=1),
-        pathbar=dict(visible=True, thickness=22, textfont=dict(family=FONT, size=12)),
+        pathbar=dict(visible=False),
         maxdepth=-1,
     ))
     fig.update_layout(
         paper_bgcolor="rgba(0,0,0,0)", font=dict(family=FONT, color=TEXT),
         margin=dict(l=0, r=0, t=0, b=0),
-        hoverlabel=dict(bgcolor="#0f1219", bordercolor=BORDER,
-                        font=dict(family="'JetBrains Mono', Consolas, monospace", size=12, color=TEXT),
-                        align="left"),
+        hoverlabel=dict(bgcolor="#11151d", bordercolor="#2c3442",
+                        font=dict(family=FONT, size=12.5, color=TEXT), align="left"),
     )
     return fig
 
@@ -3173,24 +3177,30 @@ themes_tab = html.Div([
 ])
 
 # ── Map tab ───────────────────────────────────────────────────────────────────
-map_tab = html.Div([
-    _page_head("Map", "Every stock as a box · grouped by sector and industry · "
-                      "green = up, red = down · hover for details, click to open Deep Dive", [
-        dcc.Loading(html.Div(id="map-status", className="status"), type="dot", color=ACCENT),
-        _seg("seg-map-universe", [{"label": "S&P 500", "value": "sp500"},
-                                  {"label": "My watchlist", "value": "watchlist"}], "sp500"),
-        _seg("seg-map-size", [{"label": "Size: market cap", "value": "cap"},
-                              {"label": "Equal", "value": "equal"}], "cap"),
-        _btn("Refresh", "btn-map-refresh"),
-    ]),
+map_tab = html.Div(className="map-page", children=[
     html.Div([
-        _seg("seg-map-period", [{"label": p, "value": p} for p, *_ in MAP_PERIODS], "1D"),
-        html.Div(id="map-legend", className="map-legend", children=_map_legend("1D")),
-    ], className="map-toolbar"),
+        html.Div([
+            html.H1("Market Map", className="map-title"),
+            dcc.Loading(html.Div(id="map-status", className="map-summary"),
+                        type="dot", color=ACCENT, parent_className="map-summary-wrap"),
+        ], className="map-head-left"),
+        html.Div([
+            _seg("seg-map-period", [{"label": p, "value": p} for p, *_ in MAP_PERIODS], "1D"),
+            _seg("seg-map-universe", [{"label": "S&P 500", "value": "sp500"},
+                                      {"label": "Watchlist", "value": "watchlist"}], "sp500"),
+            _seg("seg-map-size", [{"label": "Market cap", "value": "cap"},
+                                  {"label": "Equal", "value": "equal"}], "cap"),
+            html.Button("↻", id="btn-map-refresh", n_clicks=0, title="Refresh data",
+                        className="btn btn-icon"),
+        ], className="map-controls"),
+    ], className="map-head"),
     html.Div(dcc.Graph(id="graph-map", config={"displayModeBar": False}, responsive=True,
                        className="map-graph", figure=_empty_fig("Loading the S&P 500 map…")),
              className="map-panel"),
-    html.Div(id="map-foot", className="map-foot"),
+    html.Div([
+        html.Div(id="map-foot", className="map-foot"),
+        html.Div(id="map-legend", className="map-legend", children=_map_legend("1D")),
+    ], className="map-footer"),
 ])
 
 # ── Deep Dive tab ─────────────────────────────────────────────────────────────
@@ -3295,6 +3305,7 @@ learn_tab = html.Div([
 # ── Root layout ───────────────────────────────────────────────────────────────
 app.layout = html.Div(className="app", children=[
     dcc.Store(id="store-watchlists", data=load_watchlists()),
+    dcc.Store(id="store-dive-request", data=None),   # ticker sent from the map to Deep Dive
     dcc.Interval(id="interval-markets", interval=5 * 60 * 1000, n_intervals=0),
 
     html.Header([
@@ -4808,23 +4819,28 @@ def update_map(tab, universe, period, size_by, _refresh):
     up, down = int((pct > 0).sum()), int((pct < 0).sum())
     ts = pd.Timestamp.now().strftime("%I:%M %p").lstrip("0")
     name = "S&P 500" if universe == "sp500" else "Watchlist"
-    status = f"{len(df)} stocks · {MAP_LABEL[period]} · updated {ts}"
+    status = [
+        html.Span(name, className="map-sum-name"),
+        html.Span(_pct(avg), className=f"chip chip-{_tone(avg)}"),
+        html.Span(MAP_LABEL[period], className="map-sum-muted"),
+        html.Span([html.Span("▲ ", className="up"), f"{up}",
+                   html.Span("   ▼ ", className="down"), f"{down}"], className="map-sum-count"),
+        html.Span(f"{len(df)} stocks · {ts}", className="map-sum-muted"),
+    ]
     foot = [
-        html.Span([f"{name} {MAP_LABEL[period]} (cap-weighted): ",
-                   html.Span(_pct(avg), className=f"chip chip-{_tone(avg)}")]),
-        html.Span(f"{up} up · {down} down"),
-        html.Span("Amber outline = in your watchlist") if highlight else None,
-        html.Span("Click a sector or industry name to zoom in; use the bar above the map to zoom out"),
+        html.Span("Hover for details"),
+        html.Span("Click a stock to open its Deep Dive"),
+        html.Span("Click a sector or industry header to zoom; click it again to zoom out"),
+        html.Span([html.Span(className="map-key-outline"), "In your watchlist"]) if highlight else None,
     ]
     if period == "1H":
-        foot.append(html.Span("1H = the last 60 minutes of trading (the final hour of the "
-                              "last session when the market is closed)"))
+        foot.append(html.Span("1H = last 60 minutes of trading"))
     return fig, status, _map_legend(period), _kids(*foot)
 
 
 @app.callback(
-    Output("main-tabs",         "value"),
-    Output("store-dive-ticker", "data", allow_duplicate=True),
+    Output("main-tabs",          "value"),
+    Output("store-dive-request", "data"),
     Input("graph-map", "clickData"),
     prevent_initial_call=True,
 )
@@ -4833,7 +4849,24 @@ def map_open_dive(click):
     pid = str(pts[0].get("id", "")) if pts else ""
     if not pid.startswith("T|"):
         return no_update, no_update          # sector/industry click just zooms
-    return "tab-deep", pid[2:]
+    return "tab-deep", {"ticker": pid[2:], "ts": time.time()}
+
+
+# store-dive-ticker lives in the Deep Dive tab and restores its last value from
+# localStorage when that tab mounts, which would overwrite a ticker written while
+# the tab was hidden. So the map leaves a request in a root-level store, and it is
+# applied here once Deep Dive is showing (the response lands after the restore).
+@app.callback(
+    Output("store-dive-ticker",  "data", allow_duplicate=True),
+    Output("store-dive-request", "data", allow_duplicate=True),
+    Input("main-tabs",          "value"),
+    Input("store-dive-request", "data"),
+    prevent_initial_call=True,
+)
+def apply_dive_request(tab, req):
+    if tab != "tab-deep" or not req or not req.get("ticker"):
+        return no_update, no_update
+    return req["ticker"], None
 
 
 def _warm_caches():
