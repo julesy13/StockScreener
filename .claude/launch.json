@@ -4,8 +4,21 @@
     {
       "name": "dashboard",
       "runtimeExecutable": ".venv/Scripts/python.exe",
-      "runtimeArgs": ["app.py"],
+      "runtimeArgs": [
+        "app.py"
+      ],
       "port": 8050
+    },
+    {
+      "name": "dashboard-alt",
+      "runtimeExecutable": ".venv/Scripts/python.exe",
+      "runtimeArgs": [
+        "app.py"
+      ],
+      "env": {
+        "PORT": "8051"
+      },
+      "port": 8051
     }
   ]
 }

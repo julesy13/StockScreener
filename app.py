@@ -1507,6 +1507,172 @@ def analyst_window(records: list, window: str, sort: str, headlines: list | None
     rows.sort(key=keys.get(sort, keys["coverage"]))
     return rows[:ANALYST_MAX_ROWS], tot
 
+# ── Market map data (FinViz-style heatmap) ───────────────────────────────────
+SP500_FILE = os.path.join(SCRIPT_DIR, "sp500_cache.json")
+SP500_URL  = ("https://raw.githubusercontent.com/datasets/"
+              "s-and-p-500-companies/main/data/constituents.csv")
+SP500_TTL  = 7 * 86400
+MAP_TTL    = 5 * 60
+
+GICS_LABEL = {
+    "Information Technology": "Technology", "Financials": "Financials",
+    "Health Care": "Health Care", "Communication Services": "Communication",
+    "Consumer Discretionary": "Cons. Discretionary", "Industrials": "Industrials",
+    "Consumer Staples": "Cons. Staples", "Energy": "Energy", "Utilities": "Utilities",
+    "Real Estate": "Real Estate", "Materials": "Materials",
+}
+YAHOO_SECTOR_LABEL = {yahoo: label for label, yahoo, _ in SECTORS}
+
+# value, trading days back (None = live/intraday), color scale ±%, label
+MAP_PERIODS = [
+    ("1H", None, 1,  "past hour"),
+    ("1D", None, 3,  "today"),
+    ("1W", 5,    6,  "past week"),
+    ("2W", 10,   8,  "past 2 weeks"),
+    ("1M", 21,   10, "past month"),
+    ("3M", 63,   15, "past 3 months"),
+    ("6M", 126,  20, "past 6 months"),
+    ("1Y", 252,  30, "past year"),
+]
+MAP_SPAN  = {p: s for p, _, s, _ in MAP_PERIODS}
+MAP_LABEL = {p: l for p, _, _, l in MAP_PERIODS}
+
+_sp500 = {"ts": 0.0, "rows": {}}
+_sp500_lock = threading.Lock()
+_map_cache: dict = {}             # key -> (timestamp, DataFrame)
+_map_lock = threading.Lock()
+_h1_cache: dict = {}              # symbol -> (timestamp, % change over the last hour)
+
+
+def load_sp500() -> dict:
+    """S&P 500 members -> {name, sector, industry}; memory → disk (7d) → GitHub CSV."""
+    with _sp500_lock:
+        if _sp500["rows"] and time.time() - _sp500["ts"] < SP500_TTL:
+            return _sp500["rows"]
+        disk = None
+        if os.path.exists(SP500_FILE):
+            try:
+                with open(SP500_FILE) as f:
+                    disk = json.load(f)
+                if time.time() - disk.get("ts", 0) < SP500_TTL:
+                    _sp500.update(ts=disk["ts"], rows=disk["rows"])
+                    return _sp500["rows"]
+            except Exception:
+                disk = None
+        try:
+            df = pd.read_csv(SP500_URL)
+            rows = {
+                str(r["Symbol"]).strip().replace(".", "-"): {
+                    "name":     r["Security"],
+                    "sector":   GICS_LABEL.get(r["GICS Sector"], r["GICS Sector"]),
+                    "industry": r["GICS Sub-Industry"],
+                } for r in df.to_dict("records")}
+            _sp500.update(ts=time.time(), rows=rows)
+            with open(SP500_FILE, "w") as f:
+                json.dump(_sp500, f)
+        except Exception as e:
+            print(f"S&P 500 list: {e}")
+            if disk:                                  # stale beats nothing
+                _sp500.update(ts=time.time() - SP500_TTL + 3600, rows=disk["rows"])
+        return _sp500["rows"]
+
+
+def get_hour_changes(symbols: list) -> dict:
+    """% change over the last 60 minutes of trading (5-minute bars), cached 5 min."""
+    now = time.time()
+    out, missing = {}, []
+    for s in symbols:
+        hit = _h1_cache.get(s)
+        if hit and now - hit[0] < MAP_TTL:
+            out[s] = hit[1]
+        else:
+            missing.append(s)
+    if missing:
+        try:
+            raw = yf.download(missing, period="2d", interval="5m", progress=False,
+                              auto_adjust=True, threads=True)
+            closes = raw["Close"] if "Close" in raw else pd.DataFrame()
+            if isinstance(closes, pd.Series):
+                closes = closes.to_frame(name=missing[0])
+            for s in missing:
+                if s not in closes.columns:
+                    continue
+                ser = closes[s].dropna()
+                if len(ser) < 2:
+                    continue
+                past = ser[ser.index <= ser.index[-1] - pd.Timedelta(minutes=60)]
+                if past.empty:
+                    continue
+                pct = float((ser.iloc[-1] / past.iloc[-1] - 1) * 100)
+                _h1_cache[s] = (now, pct)
+                out[s] = pct
+        except Exception as e:
+            print(f"Intraday download error: {e}")
+    return out
+
+
+def _map_meta(symbols: list) -> dict:
+    """Name/sector/industry for each symbol: S&P table first, Yahoo profile otherwise."""
+    sp = load_sp500()
+    meta = {s: sp[s] for s in symbols if s in sp}
+    rest = [s for s in symbols if s not in meta]
+    if rest:
+        if _yahoo._s is None:
+            _yahoo._init()
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            extras = dict(zip(rest, pool.map(_fetch_fund_extra, rest)))
+        for s in rest:
+            ex = extras.get(s) or {}
+            sec = ex.get("Sector")
+            meta[s] = {"name": None,
+                       "sector": YAHOO_SECTOR_LABEL.get(sec, sec) or "Other",
+                       "industry": ex.get("Industry") or "Other"}
+    return meta
+
+
+def build_map_frame(universe: str, force: bool = False) -> pd.DataFrame:
+    """One row per stock with sector, industry, cap and % change for every daily period."""
+    symbols = list(load_sp500()) if universe == "sp500" else list(dict.fromkeys(load_tickers()))
+    key = (universe, tuple(symbols) if universe != "sp500" else None)
+    with _map_lock:
+        hit = _map_cache.get(key)
+        if hit and not force and time.time() - hit[0] < MAP_TTL:
+            return hit[1]
+        if not symbols:
+            return pd.DataFrame()
+        meta   = _map_meta(symbols)
+        quotes = {q["symbol"]: q for q in _yahoo.get_quotes(symbols)}
+        if force:
+            for s in symbols:
+                _hist_cache.pop(s, None)
+        hists = get_histories_1y(symbols)
+        rows = []
+        for s in symbols:
+            q, ser, m = quotes.get(s) or {}, hists.get(s), meta.get(s) or {}
+            price = q.get("regularMarketPrice")
+            if price is None and ser is None:
+                continue
+            row = {
+                "Ticker": s,
+                "Company": q.get("shortName") or q.get("longName") or m.get("name") or s,
+                "Sector": m.get("sector") or "Other",
+                "Industry": m.get("industry") or "Other",
+                "Price": price if price is not None else float(ser.iloc[-1]),
+                "Market Cap": q.get("marketCap"),
+                "1D %": q.get("regularMarketChangePercent", _pct_back(ser, 1)),
+            }
+            for p, n, _s, _l in MAP_PERIODS:
+                if n is None:
+                    continue
+                if ser is not None and len(ser) > 200 and n >= len(ser):
+                    n = len(ser) - 1                     # 1Y on a series a day short
+                row[f"{p} %"] = _pct_back(ser, n)
+            rows.append(row)
+        df = pd.DataFrame(rows)
+        _map_cache[key] = (time.time(), df)
+        return df
+
+
 # ── Format helpers ────────────────────────────────────────────────────────────
 def _ok(v):
     return v is not None and not (isinstance(v, float) and v != v)
@@ -2427,6 +2593,122 @@ def _treemap_fig(df: pd.DataFrame, period: str):
                       coloraxis_showscale=False, margin=dict(l=0, r=0, t=0, b=0))
     return fig
 
+
+# FinViz-style red/grey/green steps, from -span to +span
+MAP_STOPS = [(-1.0, (246, 53, 56)), (-2/3, (191, 64, 69)), (-1/3, (139, 68, 78)),
+             (0.0, (65, 69, 84)), (1/3, (53, 118, 78)), (2/3, (47, 158, 79)),
+             (1.0, (48, 204, 90))]
+MAP_NA_COLOR = "#2a2e39"
+MAP_HEAD_COLOR = {"S": "#15181f", "I": "#1d212a"}
+
+
+def _map_color(pct, span):
+    if not _ok(pct):
+        return MAP_NA_COLOR
+    x = max(-1.0, min(1.0, pct / span))
+    for (x0, c0), (x1, c1) in zip(MAP_STOPS, MAP_STOPS[1:]):
+        if x <= x1:
+            t = (x - x0) / (x1 - x0)
+            return "#%02x%02x%02x" % tuple(round(a + (b - a) * t) for a, b in zip(c0, c1))
+    return "#%02x%02x%02x" % MAP_STOPS[-1][1]
+
+
+def _map_pct_span(v, d=2):
+    if not _ok(v):
+        return "<span style='color:#8d96a8'>—</span>"
+    color = GREEN if v > 0 else RED if v < 0 else MUTED
+    return f"<span style='color:{color}'>{v:+.{d}f}%</span>"
+
+
+def _wavg(pcts, weights):
+    pairs = [(p, w) for p, w in zip(pcts, weights) if _ok(p) and _ok(w) and w > 0]
+    tot = sum(w for _, w in pairs)
+    return sum(p * w for p, w in pairs) / tot if tot else None
+
+
+def _map_fig(df: pd.DataFrame, period: str, size_by: str, highlight: set):
+    """Sector → industry → stock treemap colored by % change over `period`."""
+    col, span = f"{period} %", MAP_SPAN.get(period, 3)
+    d = df.copy()
+    d["pct_"] = pd.to_numeric(d.get(col), errors="coerce")
+    caps = pd.to_numeric(d.get("Market Cap"), errors="coerce")
+    d["cap_"] = caps.fillna(caps.median() if caps.notna().any() else 1e9).clip(lower=1e8)
+    d["size_"] = 1.0 if size_by == "equal" else d["cap_"]
+    total = float(d["size_"].sum()) or 1.0
+
+    ids, labels, parents, values, colors, texts, hovers, fsizes, lcolors, lwidths = ([] for _ in range(10))
+
+    def add(id_, label, parent, value, color, text, hover, fsize, lcolor=BG, lwidth=1):
+        ids.append(id_); labels.append(label); parents.append(parent); values.append(value)
+        colors.append(color); texts.append(text); hovers.append(hover); fsizes.append(fsize)
+        lcolors.append(lcolor); lwidths.append(lwidth)
+
+    for sector, sdf in d.groupby("Sector", sort=False):
+        s_avg = _wavg(sdf["pct_"], sdf["cap_"])
+        up, down = int((sdf["pct_"] > 0).sum()), int((sdf["pct_"] < 0).sum())
+        add(f"S|{sector}", sector, "", 0, MAP_HEAD_COLOR["S"], sector.upper(),
+            f"<b>{sector}</b>  {_map_pct_span(s_avg)}<br>"
+            f"<span style='color:#8d96a8'>{len(sdf)} stocks · {up} up · {down} down · cap-weighted</span>",
+            12)
+        for industry, idf in sdf.groupby("Industry", sort=False):
+            iid = f"I|{sector}|{industry}"
+            i_avg = _wavg(idf["pct_"], idf["cap_"])
+            peers = idf.sort_values("cap_", ascending=False)
+            add(iid, industry, f"S|{sector}", 0, MAP_HEAD_COLOR["I"], industry,
+                f"<b>{industry}</b>  {_map_pct_span(i_avg)}<br>"
+                f"<span style='color:#8d96a8'>{sector} · {len(idf)} stocks</span>", 10)
+            peer_rows = peers.head(10)
+            for r in peers.itertuples():
+                share = r.size_ / total
+                pct = r.pct_
+                lines = [f"<span style='{'font-weight:700;color:#ffffff' if p.Ticker == r.Ticker else 'color:#c9d1dc'}'>"
+                         f"{p.Ticker:<6}</span>  {_map_pct_span(p.pct_)}"
+                         for p in peer_rows.itertuples()]
+                more = f"<br><span style='color:#5f687a'>+{len(peers) - 10} more</span>" if len(peers) > 10 else ""
+                hover = (f"<b style='font-size:15px'>{r.Ticker}</b>  {r.Company}<br>"
+                         f"<span style='font-size:18px'>{_map_pct_span(pct)}</span>"
+                         f"  <span style='color:#8d96a8'>{MAP_LABEL.get(period, period)}</span><br>"
+                         f"{_price(r.Price)} · {_large(r.cap_)} cap<br>"
+                         f"<span style='color:#8d96a8'>{industry}</span><br><br>"
+                         f"<b>Industry</b><br>" + "<br>".join(lines) + more +
+                         "<br><br><span style='color:#5f687a'>Click to open Deep Dive</span>")
+                mine = r.Ticker in highlight
+                add(f"T|{r.Ticker}", r.Ticker, iid, r.size_, _map_color(pct, span),
+                    f"<b>{r.Ticker}</b><br>{pct:+.2f}%" if _ok(pct) else f"<b>{r.Ticker}</b>",
+                    hover, max(9, min(42, round((share ** 0.5) * 240))),
+                    AMBER if mine else BG, 3 if mine else 1)
+
+    fig = go.Figure(go.Treemap(
+        ids=ids, labels=labels, parents=parents, values=values,
+        branchvalues="remainder", sort=True,
+        text=texts, texttemplate="%{text}", textposition="middle center",
+        customdata=hovers, hovertemplate="%{customdata}<extra></extra>",
+        marker=dict(colors=colors, line=dict(color=lcolors, width=lwidths),
+                    pad=dict(t=16, l=1, r=1, b=1)),
+        textfont=dict(family=FONT, color="#ffffff", size=fsizes),
+        tiling=dict(pad=1),
+        pathbar=dict(visible=True, thickness=22, textfont=dict(family=FONT, size=12)),
+        maxdepth=-1,
+    ))
+    fig.update_layout(
+        paper_bgcolor="rgba(0,0,0,0)", font=dict(family=FONT, color=TEXT),
+        margin=dict(l=0, r=0, t=0, b=0),
+        hoverlabel=dict(bgcolor="#0f1219", bordercolor=BORDER,
+                        font=dict(family="'JetBrains Mono', Consolas, monospace", size=12, color=TEXT),
+                        align="left"),
+    )
+    return fig
+
+
+def _map_legend(period):
+    span = MAP_SPAN.get(period, 3)
+    steps = [-1, -2/3, -1/3, 0, 1/3, 2/3, 1]
+    def fmt(x):
+        v = round(x * span, 1)
+        return "0%" if v == 0 else f"{v:+.1f}".replace(".0", "") + "%"
+    return [html.Span(fmt(x), className="map-swatch",
+                      style={"background": _map_color(x * span, span)}) for x in steps]
+
 # ── Tables ────────────────────────────────────────────────────────────────────
 # source column -> (header, kind)
 COL_SPECS = {
@@ -2890,6 +3172,27 @@ themes_tab = html.Div([
     ], className="explore"),
 ])
 
+# ── Map tab ───────────────────────────────────────────────────────────────────
+map_tab = html.Div([
+    _page_head("Map", "Every stock as a box · grouped by sector and industry · "
+                      "green = up, red = down · hover for details, click to open Deep Dive", [
+        dcc.Loading(html.Div(id="map-status", className="status"), type="dot", color=ACCENT),
+        _seg("seg-map-universe", [{"label": "S&P 500", "value": "sp500"},
+                                  {"label": "My watchlist", "value": "watchlist"}], "sp500"),
+        _seg("seg-map-size", [{"label": "Size: market cap", "value": "cap"},
+                              {"label": "Equal", "value": "equal"}], "cap"),
+        _btn("Refresh", "btn-map-refresh"),
+    ]),
+    html.Div([
+        _seg("seg-map-period", [{"label": p, "value": p} for p, *_ in MAP_PERIODS], "1D"),
+        html.Div(id="map-legend", className="map-legend", children=_map_legend("1D")),
+    ], className="map-toolbar"),
+    html.Div(dcc.Graph(id="graph-map", config={"displayModeBar": False}, responsive=True,
+                       className="map-graph", figure=_empty_fig("Loading the S&P 500 map…")),
+             className="map-panel"),
+    html.Div(id="map-foot", className="map-foot"),
+])
+
 # ── Deep Dive tab ─────────────────────────────────────────────────────────────
 deep_tab = html.Div([
     dcc.Store(id="store-picks",       data=None),
@@ -3010,6 +3313,7 @@ app.layout = html.Div(className="app", children=[
                     selected_className="nav-tab--selected", children=content)
             for label, value, content in [
                 ("Markets",  "tab-markets",  markets_tab),
+                ("Map",      "tab-map",      map_tab),
                 ("Top News", "tab-top-news", top_news_tab),
                 ("Themes",   "tab-themes",   themes_tab),
                 ("Screener", "tab-screener", screener_tab),
@@ -4466,8 +4770,75 @@ def render_learn_side(progress, current):
     return prog, lib
 
 
+# ── MAP CALLBACKS ─────────────────────────────────────────────────────────────
+@app.callback(
+    Output("graph-map",  "figure"),
+    Output("map-status", "children"),
+    Output("map-legend", "children"),
+    Output("map-foot",   "children"),
+    Input("main-tabs",        "value"),
+    Input("seg-map-universe", "value"),
+    Input("seg-map-period",   "value"),
+    Input("seg-map-size",     "value"),
+    Input("btn-map-refresh",  "n_clicks"),
+)
+def update_map(tab, universe, period, size_by, _refresh):
+    if tab != "tab-map":
+        return no_update, no_update, no_update, no_update
+    trigger = callback_context.triggered[0]["prop_id"] if callback_context.triggered else ""
+    force = trigger.startswith("btn-map-refresh")
+    universe, period = universe or "sp500", period or "1D"
+    df = build_map_frame(universe, force=force)
+    if df.empty:
+        return (_empty_fig("No data — check your connection and press Refresh"),
+                html.Span("No data", className="status-warn"), no_update, "")
+    if period == "1H":
+        if force:
+            for s in df["Ticker"]:
+                _h1_cache.pop(s, None)
+        h1 = get_hour_changes(list(df["Ticker"]))
+        df = df.assign(**{"1H %": df["Ticker"].map(h1)})
+    highlight = set(_my_tickers()) if universe == "sp500" else set()
+    fig = _map_fig(df, period, size_by or "cap", highlight)
+
+    col = f"{period} %"
+    pct = pd.to_numeric(df[col], errors="coerce")
+    caps = pd.to_numeric(df["Market Cap"], errors="coerce")
+    avg = _wavg(pct, caps)
+    up, down = int((pct > 0).sum()), int((pct < 0).sum())
+    ts = pd.Timestamp.now().strftime("%I:%M %p").lstrip("0")
+    name = "S&P 500" if universe == "sp500" else "Watchlist"
+    status = f"{len(df)} stocks · {MAP_LABEL[period]} · updated {ts}"
+    foot = [
+        html.Span([f"{name} {MAP_LABEL[period]} (cap-weighted): ",
+                   html.Span(_pct(avg), className=f"chip chip-{_tone(avg)}")]),
+        html.Span(f"{up} up · {down} down"),
+        html.Span("Amber outline = in your watchlist") if highlight else None,
+        html.Span("Click a sector or industry name to zoom in; use the bar above the map to zoom out"),
+    ]
+    if period == "1H":
+        foot.append(html.Span("1H = the last 60 minutes of trading (the final hour of the "
+                              "last session when the market is closed)"))
+    return fig, status, _map_legend(period), _kids(*foot)
+
+
+@app.callback(
+    Output("main-tabs",         "value"),
+    Output("store-dive-ticker", "data", allow_duplicate=True),
+    Input("graph-map", "clickData"),
+    prevent_initial_call=True,
+)
+def map_open_dive(click):
+    pts = (click or {}).get("points") or []
+    pid = str(pts[0].get("id", "")) if pts else ""
+    if not pid.startswith("T|"):
+        return no_update, no_update          # sector/industry click just zooms
+    return "tab-deep", pid[2:]
+
+
 def _warm_caches():
     try:
+        build_map_frame("sp500")
         load_analyst_data()
         fetch_analyst_headlines()
         build_weekly_picks()          # no-op if this week's list already exists
@@ -4477,6 +4848,7 @@ def _warm_caches():
 
 if __name__ == "__main__":
     threading.Thread(target=_warm_caches, daemon=True).start()
-    print(f"\n  Open on this machine : http://localhost:8050")
-    print(f"  Open on phone/other  : http://{LOCAL_IP}:8050\n")
-    app.run(debug=False, host="0.0.0.0", port=8050)
+    port = int(os.environ.get("PORT", 8050))
+    print(f"\n  Open on this machine : http://localhost:{port}")
+    print(f"  Open on phone/other  : http://{LOCAL_IP}:{port}\n")
+    app.run(debug=False, host="0.0.0.0", port=port)

@@ -31,6 +31,7 @@ On startup the app warms its caches in the background (analyst data, analyst hea
 | Tab | What it shows |
 |---|---|
 | **Markets** | Index and sector-ETF performance, today's movers (US stocks over $2B), and a compare chart |
+| **Map** | A FinViz-style heatmap of the S&P 500 (or your watchlist): boxes sized by market cap, grouped by sector and industry, colored green/red by % change over 1H, 1D, 1W, 2W, 1M, 3M, 6M or 1Y. Hover for details and industry peers; click a stock to open its Deep Dive |
 | **Top News** | The biggest market stories of the last 24 or 48 hours, grouped across outlets and ranked by how widely they're covered, with a market pulse, topic filter and most-mentioned stocks |
 | **Themes** | Thematic baskets (built around the AI-infrastructure watchlist) compared with the S&P 500 |
 | **Screener** | Your watchlist with fundamentals, a market map sized by market cap, and charts |
