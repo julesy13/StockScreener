@@ -254,6 +254,8 @@
       if (t) request(t);
     } else if (cur && cur.el) {
       hide(false);
+    } else if ((cur || pendingKey) && !(e.target instanceof Element && e.target.closest("#graph-map"))) {
+      hide(false);              // a fast flick off the map can skip Plotly's unhover
     } else if (pendingKey && pendingKey.startsWith("card:")) {
       clearTimeout(showT);
       pendingKey = null;
