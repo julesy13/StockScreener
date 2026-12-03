@@ -42,6 +42,13 @@ On startup the app warms its caches in the background (analyst data, analyst hea
 | **Deep Dive** | "This week's 10" picks, each with business summary, drivers, financial trends, leadership and SEC filings |
 | **Learn** | Short investing lessons with live examples from your watchlist, plus quizzes and progress tracking |
 
+### Getting around
+
+- **Search any ticker** from the box in the top bar (press `/` or `Ctrl+K`) to open its Deep Dive.
+- **Links work**: the address follows the open tab, e.g. `http://localhost:8050/#map` or `#deep-dive/NVDA`, so refresh keeps your place, Back/Forward move between tabs and you can bookmark a company.
+- **Keyboard**: `[` and `]` switch tabs, `Enter` runs a screen from any filter or ticker box, `Enter`/`Space` opens a focused card, `?` lists the shortcuts.
+- Companies that report in another currency (TSM, SK Hynix…) are converted to US dollars at today's rate and marked in Deep Dive.
+
 ### Screenshots
 
 **Top News**: the day's biggest stories, each with its sources, the stocks involved and how they moved
@@ -78,6 +85,7 @@ Options:
 | `--asc` / `--desc` | Sort direction (default descending) |
 | `--filter` | Apply the filters in `config.json` |
 | `--tickers AAPL MSFT ...` | Screen these tickers instead of `tickers.txt` for this run |
+| `--wide` | Show every column; by default less important columns are hidden to fit the terminal |
 
 Example: `.\.venv\Scripts\python.exe screener.py --sort 1Y --filter`
 
@@ -85,7 +93,7 @@ Columns: price, % change (1D–1Y), market cap, P/E, forward P/E, PEG, EPS, reve
 
 ## Configuration
 
-- **`tickers.txt`**: your default watchlist, one ticker per line. The dashboard uses it too and stars these tickers.
+- **`tickers.txt`**: your default watchlist, one ticker per line (or several, separated by spaces or commas; `#` starts a comment). The dashboard uses it too and stars these tickers.
 - **`config.json`**: filters for `screener.py --filter`. Set a value to `null` to turn that filter off.
 
   ```json
@@ -116,7 +124,7 @@ app.py         Dash dashboard
 screener.py    Command-line screener
 filters.py     Filter logic for config.json
 lessons.py     Content for the Learn tab
-assets/        Dashboard stylesheet
+assets/        Dashboard stylesheet and small browser-side helpers (ux.js)
 docs/          README screenshots
 ```
 

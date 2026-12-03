@@ -25,24 +25,25 @@ SCRIPT_DIR      = os.path.dirname(os.path.abspath(__file__))
 WATCHLISTS_FILE = os.path.join(SCRIPT_DIR, "watchlists.json")
 
 # ── Design tokens (mirrors assets/style.css) ─────────────────────────────────
-BG        = "#0b0e14"
-SURFACE   = "#12161f"
-SURFACE_2 = "#181d28"
-SURFACE_3 = "#1f2532"
-BORDER    = "#232a37"
-GRID      = "#1b212c"
-TEXT      = "#e9edf3"
-MUTED     = "#8d96a8"
-SUBTLE    = "#5f687a"
-ACCENT    = "#4f8cff"
-GREEN     = "#21c07a"
-RED       = "#f2495c"
-AMBER     = "#f5a524"
+BG        = "#f4eae2"     # "Fuji morning" gradient top (cream)
+SURFACE   = "#ffffff"
+SURFACE_2 = "#f5f6f9"
+SURFACE_3 = "#eceff4"
+BORDER    = "#e1e5ed"
+GRID      = "#eef0f4"
+TEXT      = "#1a2133"
+MUTED     = "#5b6479"
+SUBTLE    = "#868ea2"
+ACCENT    = "#3e5079"     # gradient bottom (navy)
+GREEN     = "#0a8754"
+RED       = "#d6334a"
+AMBER     = "#a86200"
 FONT      = "Inter, -apple-system, 'Segoe UI', Roboto, system-ui, sans-serif"
 
+# readable on white; first four = S&P 500, Nasdaq, Dow, Russell
 CHART_COLORS = [
-    "#4f8cff", "#f5a524", "#a78bfa", "#21c07a", "#f472b6", "#22d3ee",
-    "#fb7185", "#facc15", "#34d399", "#c084fc", "#60a5fa", "#fb923c",
+    "#3e63dd", "#f08c00", "#7048e8", "#0ca678", "#d6336c", "#1098ad",
+    "#e8590c", "#5c940d", "#ae3ec9", "#1c7ed6", "#c2255c", "#2b8a3e",
 ]
 
 # ── Market constants ──────────────────────────────────────────────────────────
@@ -156,14 +157,18 @@ _yahoo = _YahooSession()
 US_EXCHANGES = ["NMS", "NGM", "NCM", "NYQ"]   # NASDAQ tiers + NYSE
 
 
+_screen_error = {"code": None}      # last HTTP error from Yahoo's screener, if any
+
+
 def yahoo_screen(operands: list, max_results: int = 500) -> pd.DataFrame:
+    _screen_error["code"] = None
     base = [
         {"operator": "EQ", "operands": ["region", "us"]},
         {"operator": "EQ", "operands": ["quoteType", "EQUITY"]},
         {"operator": "OR", "operands": [{"operator": "EQ", "operands": ["exchange", e]}
                                         for e in US_EXCHANGES]},
     ]
-    all_quotes = []
+    all_quotes, total = [], 0
     batch = 250
     for offset in range(0, max_results, batch):
         payload = {
@@ -179,7 +184,8 @@ def yahoo_screen(operands: list, max_results: int = 500) -> pd.DataFrame:
         try:
             resp = _yahoo.post_screener(payload)
             if not resp.ok:
-                print(f"Yahoo screener {resp.status_code}: {resp.text[:300]}")
+                _screen_error["code"] = resp.status_code
+                print(f"Yahoo screener {resp.status_code}: {resp.text[:300]}", flush=True)
                 resp.raise_for_status()
             result = resp.json().get("finance", {}).get("result") or []
             if not result:
@@ -216,7 +222,9 @@ def yahoo_screen(operands: list, max_results: int = 500) -> pd.DataFrame:
         df["52W Pos %"] = (df["Price"] - df["52W Low"]) / rng * 100
     keep = ["Ticker", "Company", "Price", "1D %", "1Y %", "Market Cap", "P/E", "Fwd P/E",
             "EPS", "Avg Volume", "Volume", "52W High", "52W Low", "52W Pos %", "Earnings"]
-    return df[[c for c in keep if c in df.columns]]
+    out = df[[c for c in keep if c in df.columns]].copy()
+    out.attrs["total"] = total
+    return out
 
 
 # Filter definitions: id, label, unit, group, Yahoo screener field, scale, local column.
@@ -238,8 +246,12 @@ FILTERS = [
     ("p1y",    "1Y change",       "%",  "Performance",            None,                                            1,   "1Y %"),
 ]
 FILTER_IDS = [f[0] for f in FILTERS]
-# columns the "All US stocks" universe returns, so local-only filters still work there
-ALL_MODE_LOCAL = {"Fwd P/E", "52W Pos %", "1Y %"}
+# "All US stocks": Yahoo's screener narrows the universe first, then every range is
+# re-checked locally against the numbers shown in the table (Yahoo's own P/E and PEG
+# fields use different definitions, so its server-side cut alone lets mismatches in).
+FILTER_ALL_MAX = 750                    # largest matches (by market cap) to check
+YAHOO_EXACT    = {"mcap", "vol"}        # server fields that equal the displayed value
+PERF_FILTERS   = {"p1m": 21, "p3m": 63, "p6m": 126}
 
 FILTER_PRESETS = {
     "large":    ("Mega caps",  {"mcap": (200, None)}),
@@ -249,36 +261,86 @@ FILTER_PRESETS = {
 }
 
 
-def _apply_local_filters(df: pd.DataFrame, mins: dict, maxs: dict, skip_yahoo: bool):
+def _to_num(v):
+    """Filter box value -> float, or None when blank / not a number."""
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f else None
+
+
+def _clean_ranges(raw_mins: dict, raw_maxs: dict):
+    """Parse min/max boxes; a min above its max is swapped rather than matching nothing."""
+    mins, maxs = {}, {}
+    for fid in FILTER_IDS:
+        lo, hi = _to_num(raw_mins.get(fid)), _to_num(raw_maxs.get(fid))
+        if lo is not None and hi is not None and lo > hi:
+            lo, hi = hi, lo
+        mins[fid], maxs[fid] = lo, hi
+    return mins, maxs
+
+
+def _apply_local_filters(df: pd.DataFrame, mins: dict, maxs: dict):
+    """Keep rows whose displayed values fall inside every set range. A row with no
+    value for a filtered metric is dropped (it can't be shown to match)."""
     mask, ignored = pd.Series(True, index=df.index), []
-    for fid, label, _u, _g, yfield, scale, col in FILTERS:
+    for fid, label, _u, _g, _yfield, scale, col in FILTERS:
         lo, hi = mins.get(fid), maxs.get(fid)
         if lo is None and hi is None:
-            continue
-        if skip_yahoo and yfield:
             continue
         if col not in df.columns:
             ignored.append(label)
             continue
         ser = pd.to_numeric(df[col], errors="coerce")
         if lo is not None:
-            mask &= ser >= float(lo) * scale
+            mask &= ser >= lo * scale
         if hi is not None:
-            mask &= ser <= float(hi) * scale
+            mask &= ser <= hi * scale
     return df[mask.fillna(False)], ignored
 
 
 def build_yahoo_operands(mins: dict, maxs: dict) -> list:
+    """Server-side pre-filter. Fields whose Yahoo definition differs from the displayed
+    one get a widened range, so the exact local check never loses a real match."""
     ops = []
     for fid, _l, _u, _g, yfield, scale, _c in FILTERS:
         if not yfield:
             continue
         lo, hi = mins.get(fid), maxs.get(fid)
+        if fid not in YAHOO_EXACT:
+            lo = None if lo is None else lo - abs(lo) * 0.35 - 1
+            hi = None if hi is None else hi + abs(hi) * 0.35 + 1
         if lo is not None:
             ops.append({"operator": "GT", "operands": [yfield, float(lo) * scale]})
         if hi is not None:
             ops.append({"operator": "LT", "operands": [yfield, float(hi) * scale]})
     return ops
+
+
+ENRICH_KEYS = ["Sector", "Industry", "Rev Growth %", "Profit Margin %", "Gross Margin %",
+               "Op Margin %", "PEG", "EV/EBITDA", "FCF", "Cash", "Debt"]
+
+
+def _enrich_filter_rows(df: pd.DataFrame, with_perf: bool) -> pd.DataFrame:
+    """Add profile/fundamental columns (and 1W–6M performance when asked) to screener rows."""
+    if df.empty:
+        return df
+    tickers = df["Ticker"].tolist()
+    if _yahoo._s is None:
+        _yahoo._init()
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        extras = list(pool.map(_fetch_fund_extra, tickers))
+    df = df.copy()
+    for k in ENRICH_KEYS:
+        df[k] = [(e or {}).get(k) for e in extras]
+    if with_perf:
+        hists = get_histories_1y(tickers)
+        for label, n in (("1W %", 5), ("1M %", 21), ("3M %", 63), ("6M %", 126)):
+            df[label] = [_pct_back(hists.get(t), n) for t in tickers]
+    return df
 
 # ── Market snapshot (bulk yf.download) ───────────────────────────────────────
 def fetch_market_snapshot():
@@ -336,8 +398,18 @@ def watchlist_options(lists: dict) -> list:
     return [{"label": "Default (tickers.txt)", "value": "__default__"}] + \
            [{"label": n, "value": n} for n in lists]
 
+_TICKER_OK = re.compile(r"[A-Z0-9^][A-Z0-9.\-=^]{0,14}")
+
+
 def _parse_tickers(text) -> list:
-    return [t.strip().upper() for t in (text or "").replace(",", " ").split() if t.strip()]
+    """'aapl, $msft; brk.b' -> ['AAPL', 'MSFT', 'BRK-B'] (Yahoo spells share classes with '-')."""
+    out = []
+    for tok in re.split(r"[\s,;|/]+", str(text or "").upper()):
+        tok = tok.strip().lstrip("$#").rstrip(".")
+        tok = re.sub(r"^([A-Z]{1,5})\.([A-C])$", r"\1-\2", tok)
+        if tok and _TICKER_OK.fullmatch(tok):
+            out.append(tok)
+    return list(dict.fromkeys(out))
 
 def _local_ip() -> str:
     try:
@@ -350,6 +422,7 @@ def _local_ip() -> str:
         return "localhost"
 
 LOCAL_IP = _local_ip()
+PORT     = int(os.environ.get("PORT", 8050))
 
 # ── Price history cache ──────────────────────────────────────────────────────
 HIST_CACHE_TTL = 30 * 60
@@ -879,6 +952,31 @@ def _pct_or_none(v):
     return v * 100 if isinstance(v, (int, float)) and v == v else None
 
 
+FX_TTL = 6 * 3600
+_fx_cache: dict = {}              # currency -> (timestamp, USD per unit)
+
+
+def fx_to_usd(cur) -> float | None:
+    """USD value of one unit of `cur` (Yahoo FX quote, cached). 1.0 for USD, None if unknown.
+    Foreign filers (TSM, SK Hynix ADRs...) report statements in their home currency."""
+    if not cur or cur == "USD":
+        return 1.0
+    hit = _fx_cache.get(cur)
+    if hit and time.time() - hit[0] < FX_TTL:
+        return hit[1]
+    pair, div = (("GBPUSD=X", 100) if cur == "GBp" else ("ILSUSD=X", 100) if cur == "ILA"
+                 else (f"{cur}USD=X", 1))
+    q = _yahoo.get_quotes([pair])
+    rate = (q[0].get("regularMarketPrice") if q else None)
+    rate = rate / div if _ok(rate) and rate > 0 else None
+    if rate:
+        _fx_cache[cur] = (time.time(), rate)
+    return rate
+
+
+FUND_MONEY_KEYS = ("FCF", "Cash", "Debt")      # financialData values in the filing currency
+
+
 def _fetch_fund_extra(sym: str) -> dict:
     hit = _fund_cache.get(sym)
     if hit and time.time() - hit[0] < FUND_TTL:
@@ -894,12 +992,14 @@ def _fetch_fund_extra(sym: str) -> dict:
     fd, ks = r.get("financialData") or {}, r.get("defaultKeyStatistics") or {}
     sp, ce = r.get("summaryProfile") or {}, r.get("calendarEvents") or {}
     dates = [_raw(x) for x in (ce.get("earnings") or {}).get("earningsDate", []) if _raw(x)]
+    gm = _raw(fd.get("grossMargins"))
     out = {
         "Sector":          sp.get("sector"),
         "Industry":        sp.get("industry"),
         "Rev Growth %":    _pct_or_none(_raw(fd.get("revenueGrowth"))),
         "Profit Margin %": _pct_or_none(_raw(fd.get("profitMargins"))),
-        "Gross Margin %":  _pct_or_none(_raw(fd.get("grossMargins"))),
+        # banks and insurers have no gross margin; Yahoo reports them as exactly 0
+        "Gross Margin %":  _pct_or_none(gm) if gm else None,
         "Op Margin %":     _pct_or_none(_raw(fd.get("operatingMargins"))),
         "FCF":             _raw(fd.get("freeCashflow")),
         "Cash":            _raw(fd.get("totalCash")),
@@ -915,7 +1015,14 @@ def _fetch_fund_extra(sym: str) -> dict:
         "Short %":         _pct_or_none(_raw(ks.get("shortPercentOfFloat"))),
         "Inst %":          _pct_or_none(_raw(ks.get("heldPercentInstitutions"))),
         "Earnings":        min(dates) if dates else None,
+        "Fin Currency":    fd.get("financialCurrency") or "USD",
     }
+    if out["Fin Currency"] != "USD":
+        rate = fx_to_usd(out["Fin Currency"])
+        for k in FUND_MONEY_KEYS:
+            out[k] = out[k] * rate if rate and _ok(out[k]) else None
+        # Yahoo divides a USD enterprise value by home-currency EBITDA for these
+        out["EV/EBITDA"] = None
     _fund_cache[sym] = (time.time(), out)
     return out
 
@@ -972,20 +1079,25 @@ def fetch_fundamentals(symbols: list) -> list:
 
 # ── Thematic baskets (built around the AI-infrastructure watchlist) ──────────
 THEMES = [
-    ("ai-compute", "AI Compute & Semis", "GPUs, custom silicon and foundry",
-     ["NVDA", "AMD", "AVGO", "MRVL", "TSM", "ARM", "ASML"]),
-    ("memory", "Memory & Storage", "HBM, DRAM and NAND for AI servers",
-     ["MU", "SNDK", "WDC", "STX"]),
-    ("power", "AI Power & Nuclear", "Generation and nuclear supply for data centers",
-     ["CEG", "VST", "OKLO", "SMR", "TLN", "NRG", "CCJ", "BWXT"]),
+    ("ai-compute", "AI Compute & Semis", "GPUs, custom silicon, networking chips and chip equipment",
+     ["NVDA", "AMD", "AVGO", "MRVL", "TSM", "ARM", "ASML", "QCOM", "AMAT", "LRCX", "KLAC",
+      "ALAB", "CRDO"]),
+    ("memory", "Memory & Storage", "HBM, DRAM, NAND and storage systems for AI servers",
+     ["MU", "SNDK", "WDC", "STX", "P", "NTAP"]),     # P = Everpure (ex-Pure Storage)
+    ("power", "AI Power & Nuclear", "Generation, fuel cells and nuclear supply for data centers",
+     ["CEG", "VST", "OKLO", "SMR", "TLN", "NRG", "CCJ", "BWXT", "LEU", "NNE", "BE"]),
     ("grid", "Grid & Electrification", "Turbines, switchgear, cooling, grid buildout",
-     ["GEV", "POWL", "ETN", "VRT", "PWR", "HUBB"]),
-    ("quantum", "Quantum Computing", "Pure-play quantum hardware & software",
-     ["IONQ", "RGTI", "QBTS", "QUBT"]),
-    ("cloud", "Hyperscalers & Cloud", "The AI capex spenders",
-     ["AMZN", "GOOGL", "MSFT", "META", "ORCL"]),
-    ("autonomy", "Autonomy & Robotics", "Self-driving, surgical and warehouse robots",
-     ["TSLA", "ISRG", "SYM", "ROK"]),
+     ["GEV", "POWL", "ETN", "VRT", "PWR", "HUBB", "EME", "MTZ", "NVT", "MOD", "AMSC"]),
+    ("quantum", "Quantum Computing", "Quantum pure-plays plus IBM",
+     ["IONQ", "RGTI", "QBTS", "QUBT", "IBM"]),
+    ("cloud", "Hyperscalers & Cloud", "The AI capex spenders and GPU neoclouds",
+     ["AMZN", "GOOGL", "MSFT", "META", "ORCL", "CRWV", "NBIS"]),
+    ("autonomy", "Autonomy & Robotics", "Self-driving, surgical, delivery and warehouse robots",
+     ["TSLA", "ISRG", "SYM", "AUR", "MBLY", "SERV"]),
+    ("automation", "Industrial Automation", "Factory controls, motion, machine vision and cobots",
+     ["ROK", "EMR", "HON", "AME", "CGNX", "TER", "ZBRA", "PTC"]),
+    ("manufacturing", "US Manufacturing", "Machinery, components and steel behind the reshoring buildout",
+     ["CAT", "DE", "PH", "ITW", "DOV", "CMI", "NUE", "FAST"]),
 ]
 THEME_BY_ID = {t[0]: t for t in THEMES}
 
@@ -1161,6 +1273,42 @@ CASH_ROWS   = ["Operating Cash Flow", "Capital Expenditure", "Free Cash Flow",
                "Repurchase Of Capital Stock", "Cash Dividends Paid"]
 
 
+STMT_TTL = 6 * 3600
+_stmt_cache: dict = {}            # symbol -> (timestamp, {a_income, q_income, a_cash, q_cash})
+
+
+def fetch_statements(sym: str) -> dict:
+    """Annual/quarterly income and cash-flow series for one company, cached 6h."""
+    sym = sym.upper().strip()
+    hit = _stmt_cache.get(sym)
+    if hit and time.time() - hit[0] < STMT_TTL:
+        return hit[1]
+    tk, out = yf.Ticker(sym), {}
+    for key, attr, rows, n in (("q_income", "quarterly_income_stmt", INCOME_ROWS, 8),
+                               ("a_income", "income_stmt", INCOME_ROWS, 5),
+                               ("a_cash", "cashflow", CASH_ROWS, 5),
+                               ("q_cash", "quarterly_cashflow", CASH_ROWS, 8)):
+        try:
+            out[key] = _stmt_series(getattr(tk, attr), rows, n)
+        except Exception as e:
+            print(f"Statements {attr} '{sym}': {e}")
+    # statements come in the filing currency; show everything in USD (today's rate)
+    cur = _fetch_fund_extra(sym).get("Fin Currency") or "USD"
+    if cur != "USD":
+        rate = fx_to_usd(cur)
+        for key in ("q_income", "a_income", "a_cash", "q_cash"):
+            st = out.get(key)
+            if not st:
+                continue
+            out[key] = {k: (v if k == "periods" else
+                            [x * rate if rate and _ok(x) else None for x in v])
+                        for k, v in st.items()}
+        out["fx"] = {"currency": cur, "rate": rate}
+    if any(v for k, v in out.items() if k != "fx"):
+        _stmt_cache[sym] = (time.time(), out)
+    return out
+
+
 def build_deep_dive(sym: str) -> dict | None:
     sym = sym.upper().strip()
     hit = _dive_cache.get(sym)
@@ -1171,7 +1319,6 @@ def build_deep_dive(sym: str) -> dict | None:
     if not q or q.get("regularMarketPrice") is None:
         return None
     company = q.get("longName") or q.get("shortName") or sym
-    tk = yf.Ticker(sym)
 
     def summary():
         try:
@@ -1183,16 +1330,7 @@ def build_deep_dive(sym: str) -> dict | None:
             return {}
 
     def statements():
-        out = {}
-        for key, attr, rows, n in (("q_income", "quarterly_income_stmt", INCOME_ROWS, 8),
-                                   ("a_income", "income_stmt", INCOME_ROWS, 5),
-                                   ("a_cash", "cashflow", CASH_ROWS, 5),
-                                   ("q_cash", "quarterly_cashflow", CASH_ROWS, 8)):
-            try:
-                out[key] = _stmt_series(getattr(tk, attr), rows, n)
-            except Exception as e:
-                print(f"Statements {attr} '{sym}': {e}")
-        return out
+        return fetch_statements(sym)
 
     def officers():
         for attempt in range(2):        # yfinance's crumb occasionally 401s once
@@ -1214,6 +1352,8 @@ def build_deep_dive(sym: str) -> dict | None:
 
     ap = res.get("assetProfile") or {}
     offs = offs or ap.get("companyOfficers") or []
+    # Yahoo gives officer pay without a currency; for foreign filers it is ambiguous, so hide it
+    pay_ok = not (stmts or {}).get("fx")
     filings = [{"type": f.get("type"), "date": f.get("date"), "title": f.get("title"),
                 "url": f.get("edgarUrl")}
                for f in (res.get("secFilings") or {}).get("filings", [])]
@@ -1234,8 +1374,11 @@ def build_deep_dive(sym: str) -> dict | None:
         "sector": ap.get("sector"), "industry": ap.get("industry"),
         "hq": ", ".join(x for x in (ap.get("city"), ap.get("state"), ap.get("country")) if x),
         "employees": ap.get("fullTimeEmployees"), "website": ap.get("website"),
+        "ir": ap.get("irWebsite"),
         "officers": [{"name": re.sub(r"\s+", " ", o.get("name", "")).strip(), "title": o.get("title", ""),
-                      "age": o.get("age"), "pay": _raw(o.get("totalPay"))} for o in offs[:10]],
+                      "age": o.get("age"),
+                      "pay": _raw(o.get("totalPay")) if pay_ok else None}
+                     for o in offs[:10]],
         "filings": filings, "eps_history": eh, "eps_trend": trend,
         "wiki": wiki, "fund": fund, **stmts,
     }
@@ -1678,7 +1821,9 @@ def _ok(v):
     return v is not None and not (isinstance(v, float) and v != v)
 
 def _pct(v, d=2):
-    return f"{v:+.{d}f}%" if _ok(v) else "—"
+    if not _ok(v):
+        return "—"
+    return f"{0:.{d}f}%" if round(v, d) == 0 else f"{v:+.{d}f}%"     # no "-0.0%"
 
 def _price(v):
     return f"${v:,.2f}" if _ok(v) else "—"
@@ -1688,13 +1833,14 @@ def _num(v, d=1):
 
 def _large(v):
     if not _ok(v): return "—"
+    if v < 0: return "−" + _large(-v)
     if v >= 1e12: return f"${v/1e12:.2f}T"
     if v >= 1e9:  return f"${v/1e9:.1f}B"
     if v >= 1e6:  return f"${v/1e6:.0f}M"
     return f"${v:,.0f}"
 
 def _tone(v):
-    if not _ok(v) or v == 0:
+    if not _ok(v) or abs(v) < 0.005:
         return "flat"
     return "up" if v > 0 else "down"
 
@@ -1804,17 +1950,17 @@ def _quote_card(ticker, id_type, sel_color=None, *, company="", price=None, chan
                                 title="Earnings " + time.strftime("%b %d", time.localtime(earnings))))
     if badge:
         badges.append(html.Span(badge, className="badge badge-hot"))
-    if ticker in _my_tickers():
-        badges.append(html.Span("★", className="badge badge-blue", title="In your watchlist (tickers.txt)"))
+    star = (html.Span("★", className="qcard-star", title="In your watchlist (tickers.txt)")
+            if ticker in _my_tickers() else None)
     return html.Div(
         id={"type": id_type, "ticker": ticker},
-        n_clicks=0,
+        n_clicks=0, tabIndex="0", role="button",
         className=_cx("qcard", "is-selected" if sel_color else ""),
         style={"--sel-color": sel_color} if sel_color else {},
         children=_kids(
             html.Div(className="qcard-swatch"),
             html.Div([
-                html.Div(html.Span(ticker, className="qcard-sym"), className="qcard-symrow"),
+                html.Div(_kids(html.Span(ticker, className="qcard-sym"), star), className="qcard-symrow"),
                 html.Img(src=src, className="qcard-spark") if src else None,
             ], className="qcard-top"),
             html.Div(company or "\u00a0", className="qcard-name", title=company),
@@ -2016,7 +2162,7 @@ def _eps_fig(d: dict):
     if fut:
         fig.add_trace(go.Bar(
             x=["Est. " + pd.Timestamp(t["end"]).strftime("%b '%y") for t in fut], y=[t["eps"] for t in fut],
-            name="Next quarters (est.)", marker=dict(color="rgba(79,140,255,0.25)",
+            name="Next quarters (est.)", marker=dict(color="rgba(62,80,121,0.18)",
                                                      line=dict(color=ACCENT, width=1), cornerradius=3),
             hoverinfo="skip"))
     _style_fig(fig, top=30)
@@ -2033,8 +2179,8 @@ def _cash_fig(st: dict, annual: bool):
     div, unit = _money_scale(*(st.get(r) for r in ("Operating Cash Flow", "Capital Expenditure",
                                                     "Free Cash Flow")))
     fig = go.Figure()
-    for row, name, color in (("Operating Cash Flow", "Operating cash flow", "#60a5fa"),
-                             ("Capital Expenditure", "Capex", "#6b7385")):
+    for row, name, color in (("Operating Cash Flow", "Operating cash flow", "#7989a7"),
+                             ("Capital Expenditure", "Capex", "#c0b7be")):
         if st.get(row):
             fig.add_trace(go.Bar(x=x, y=_scaled(st[row], div), name=name, marker=dict(color=color, cornerradius=3),
                                  customdata=[_large(abs(v)) if _ok(v) else "—" for v in st[row]],
@@ -2072,12 +2218,18 @@ def _fin_table(st: dict, annual: bool):
         body.append(html.Tr([html.Td(name)] + [html.Td(fmt(v), className=_tone(v) if key == "Net Income" else "")
                                                 for v in vals]))
         if key == "Total Revenue" and len(vals) > 1:
-            lag = 1 if annual else 4      # YoY for quarters needs 4 periods back
-            g = [((vals[i] / vals[i - lag] - 1) * 100 if i >= lag and _ok(vals[i]) and _ok(vals[i - lag])
-                  and vals[i - lag] else None) for i in range(len(vals))]
-            body.append(html.Tr([html.Td("  Growth YoY", className="sub")] +
-                                [html.Td(_pct(v, 0) if v is not None and abs(v) < 1e4 else "—",
-                                         className=_cx("sub", _tone(v))) for v in g]))
+            def growth(lag):
+                return [((vals[i] / vals[i - lag] - 1) * 100 if i >= lag and _ok(vals[i])
+                         and _ok(vals[i - lag]) and vals[i - lag] > 0 else None)
+                        for i in range(len(vals))]
+            # quarters: sequential growth always, YoY (4 back) once enough history exists
+            rows = [("Growth YoY", growth(1))] if annual else [("Growth QoQ", growth(1))]
+            if not annual and len(vals) > 4:
+                rows.append(("Growth YoY", growth(4)))
+            for name_g, g in rows:
+                body.append(html.Tr([html.Td("  " + name_g, className="sub")] +
+                                    [html.Td(_pct(v, 0) if v is not None and abs(v) < 1e4 else "—",
+                                             className=_cx("sub", _tone(v))) for v in g]))
         if key in ("Gross Profit", "Operating Income", "Net Income"):
             m = [_margin_pct(a, b) for a, b in zip(vals, rev)]
             body.append(html.Tr([html.Td("  Margin", className="sub")] +
@@ -2111,9 +2263,16 @@ def _history_block(wiki: dict):
     ), className="history")
 
 
-def _leaders_block(officers: list):
+def _leaders_block(officers: list, ir=None, website=None):
     if not officers:
-        return _empty("Leadership data unavailable")
+        link = ir or website
+        return html.Div(_kids(
+            html.Div("Yahoo Finance has no leadership list for this company right now.",
+                     className="field-hint"),
+            html.A("Investor relations site →" if ir else "Company website →", href=link,
+                   target="_blank", rel="noopener noreferrer", className="link-accent")
+            if link else None,
+        ), className="empty-note")
     return html.Div([
         html.Div([
             html.Div([html.Div(o["name"], className="lead-name"),
@@ -2240,7 +2399,7 @@ def _lesson_view(lesson: dict, how: str, done: bool, score):
     ), className="lesson")
 
 # ── Analyst UI pieces ─────────────────────────────────────────────────────────
-RATING_COLORS = ["#16935a", "#21c07a", "#6b7385", "#f2495c", "#b4232f"]
+RATING_COLORS = ["#0b7a4b", "#2fb374", "#aab1c2", "#ec5b6e", "#b4232f"]
 RATING_NAMES  = ["Strong buy", "Buy", "Hold", "Sell", "Strong sell"]
 
 
@@ -2265,8 +2424,9 @@ def _rating_block(r):
             html.Span(label or "No consensus", className=_cx("rating-label", _rating_tone(r.get("recKey")))),
             html.Span(f"{total} analysts" if total else "", className="stat-k"),
             html.Span(["PT ", html.B(_price(r.get("target"))), " ",
-                       html.Span(_pct(up, 1), className=_tone(up))],
-                      className="rating-pt") if _ok(r.get("target")) else None,
+                       html.Span(_pct(up, 0 if _ok(up) and abs(up) >= 100 else 1), className=_tone(up))],
+                      className="rating-pt", title="Mean analyst price target and upside")
+            if _ok(r.get("target")) else None,
         ], className="rating-line"),
         bar,
     ), className="rating")
@@ -2336,7 +2496,7 @@ def _style_fig(fig, *, top=34):
         font=dict(family=FONT, size=11, color=MUTED),
         margin=dict(l=4, r=4, t=top, b=4),
         hovermode="x unified",
-        hoverlabel=dict(bgcolor=SURFACE_2, bordercolor=BORDER,
+        hoverlabel=dict(bgcolor=SURFACE, bordercolor=BORDER,
                         font=dict(family=FONT, size=12, color=TEXT)),
         legend=dict(orientation="h", x=1, xanchor="right", y=1.0, yanchor="bottom",
                     bgcolor="rgba(0,0,0,0)", font=dict(size=11, color=TEXT)),
@@ -2427,11 +2587,11 @@ def _compare_figs(series: dict, order: list, xrange=None, default_months=1,
             x=xs, y=ser.round(4).tolist(), mode="lines", name=name,
             line=dict(color=color, width=2),
             fill="tozeroy" if single else None,
-            fillcolor="rgba(79,140,255,0.08)" if single else None,
+            fillcolor="rgba(62,99,221,0.07)" if single else None,
             hovertemplate=f"{name}  <b>$%{{y:,.2f}}</b><extra></extra>",
         ))
         if single:      # moving averages for a single-stock view
-            for win, col in ((50, AMBER), (200, "#a78bfa")):
+            for win, col in ((50, "#f08c00"), (200, "#7048e8")):
                 ma = ser.rolling(win, min_periods=win).mean()
                 if ma.notna().sum() > 1:
                     price_fig.add_trace(go.Scatter(
@@ -2451,7 +2611,7 @@ def _compare_figs(series: dict, order: list, xrange=None, default_months=1,
             type="date", range=xr, autorange=False,
             rangeselector=dict(
                 buttons=RANGE_BUTTONS, x=0, xanchor="left", y=1.0, yanchor="bottom",
-                bgcolor=SURFACE_2, activecolor=SURFACE_3, bordercolor=BORDER, borderwidth=1,
+                bgcolor=SURFACE, activecolor="#dfe5f0", bordercolor=BORDER, borderwidth=1,
                 font=dict(color=TEXT, size=11, family=FONT),
             ),
         )
@@ -2503,7 +2663,7 @@ def _snapshot(sym: str):
         html.Div(_kids(
             _range_bar(r.get("52W Low"), r.get("52W High"), r.get("Price"), "52W low", "high"),
             _range_bar(r.get("Target Low"), r.get("Target High"), r.get("Price"),
-                       f"{r.get('Rating') or 'Analyst'} target low", "high", mid=r.get("Target")),
+                       "Target low", "high", mid=r.get("Target")),
         ), className="snap-bars"),
         html.Div([
             stat("Market cap", _large(r.get("Market Cap"))),
@@ -2524,16 +2684,139 @@ def _snapshot(sym: str):
                  time.strftime("%b %d", time.localtime(r["Earnings"])) + f" · {ed}d"
                  if ed is not None else "—", "amber" if ed is not None and ed <= 14 else ""),
         ], className="snap-grid"),
-        html.Div(f"Consensus from {int(n_an)} analysts · Yahoo Finance" if _ok(n_an) and n_an else
-                 "Yahoo Finance", className="field-hint"),
+        html.Div(f"{r.get('Rating') or 'Consensus'} from {int(n_an)} analysts · Yahoo Finance"
+                 if _ok(n_an) and n_an else "Yahoo Finance", className="field-hint"),
     ), className="snapshot")
 
 
+CMP_MAX = 3      # companies shown side by side in the compare panel's financials table
+
+# label, value(row), format(value), which is better ("high" / "low" / None), valid(value)
+_pct_or_nm = lambda v: ("n/m" if abs(v) >= 1000 else _pct(v, 1).lstrip("+")) if _ok(v) else "—"
+_signed_large = lambda v: ("−" if v < 0 else "") + _large(abs(v)) if _ok(v) else "—"
+_ratio = lambda v: ("n/m" if v <= 0 else _num(v)) if _ok(v) else "—"
+_positive = lambda v: v > 0
+_sane_pct = lambda v: abs(v) < 1000
+CMP_GROUPS = [
+    ("Valuation", [
+        ("Market cap",   lambda r: r.get("Market Cap"), _large, None, None),
+        ("P/E (TTM)",    lambda r: r.get("P/E"), _ratio, "low", _positive),
+        ("Forward P/E",  lambda r: r.get("Fwd P/E"), _ratio, "low", _positive),
+        ("EV / EBITDA",  lambda r: r.get("EV/EBITDA"), _ratio, "low", _positive),
+        ("PT upside",    lambda r: r.get("Upside %"), lambda v: _pct(v, 1), "high", None),
+    ]),
+    ("Growth & margins", [
+        ("Rev growth",   lambda r: r.get("Rev Growth %"), _pct_or_nm, "high", _sane_pct),
+        ("Gross margin", lambda r: r.get("Gross Margin %"), _pct_or_nm, "high", _sane_pct),
+        ("Op margin",    lambda r: r.get("Op Margin %"), _pct_or_nm, "high", _sane_pct),
+        ("Free cash flow", lambda r: r.get("FCF"), _signed_large, "high", None),
+    ]),
+    ("Balance sheet & risk", [
+        ("Net cash",     lambda r: (r["Cash"] - r["Debt"]) if _ok(r.get("Cash")) and _ok(r.get("Debt"))
+                                   else None, _signed_large, "high", None),
+        ("Beta",         lambda r: r.get("Beta"), lambda v: _num(v, 2), None, None),
+        ("Short float",  lambda r: r.get("Short %"), _pct_or_nm, "low", None),
+    ]),
+]
+
+
+def _cmp_best(vals, better, valid):
+    """Indexes of the best value(s) in a row; none when fewer than two are comparable
+    or all of them tie."""
+    ok = [(i, v) for i, v in enumerate(vals) if _ok(v) and (valid is None or valid(v))]
+    if better is None or len(ok) < 2:
+        return set()
+    b = (max if better == "high" else min)(v for _, v in ok)
+    best = {i for i, v in ok if v == b}
+    return set() if len(best) == len(ok) else best
+
+
+def _cmp_range(r):
+    lo, hi, px = r.get("52W Low"), r.get("52W High"), r.get("Price")
+    if not (_ok(lo) and _ok(hi) and _ok(px)) or hi <= lo:
+        return "—"
+    pos = max(0.0, min(100.0, (px - lo) / (hi - lo) * 100))
+    return html.Div([
+        html.Div([html.Div(className="cmpx-rng-fill", style={"width": f"{pos:.1f}%"}),
+                  html.Div(className="cmpx-rng-dot", style={"left": f"{pos:.1f}%"})],
+                 className="cmpx-rng-track", title=f"{_price(lo)} – {_price(hi)}"),
+        html.Div(f"{pos:.0f}% of range", className="cmpx-rng-note"),
+    ], className="cmpx-rng")
+
+
+def _compare_table(selected: list):
+    """Side-by-side financials for 2-3 picks. Columns follow the pick order and carry
+    the same colors as the cards and chart lines; every cell has a data-fk key
+    (ticker|row) so assets/motion.js can slide columns as picks come and go."""
+    picks = selected[:CMP_MAX]
+    by_sym = {r["Ticker"]: r for r in fetch_fundamentals(picks)}
+    syms = [s for s in picks if s in by_sym]
+    if len(syms) < 2:
+        return _snapshot(syms[0]) if syms else []
+    rows = [by_sym[s] for s in syms]
+    color = {s: CHART_COLORS[selected.index(s) % len(CHART_COLORS)] for s in syms}
+    fk = lambda s, key: {"data-fk": f"{s}|{key}"}
+
+    cells = [html.Div(className="cmpx-corner")]
+    for s, r in zip(syms, rows):
+        cells.append(html.Div([
+            html.Div(className="cmpx-swatch", style={"background": color[s]}),
+            html.Div(s, className="cmpx-sym"),
+            html.Div(r.get("Company", ""), className="cmpx-name", title=r.get("Company", "")),
+            html.Div([html.Span(_price(r.get("Price")), className="cmpx-price"), _chip(r.get("1D %"))],
+                     className="cmpx-quote"),
+        ], className="cmpx-head", **fk(s, "head")))
+
+    def add_row(label, key, contents, classes=None):
+        cells.append(html.Div(label, className="cmpx-label"))
+        for i, (s, c) in enumerate(zip(syms, contents)):
+            cells.append(html.Div(c, className=_cx("cmpx-val", (classes or [""] * len(syms))[i]),
+                                  **fk(s, key)))
+
+    for group, metrics in CMP_GROUPS:
+        cells.append(html.Div(group, className="cmpx-group"))
+        for label, get, fmt, better, valid in metrics:
+            vals = [get(r) for r in rows]
+            best = _cmp_best(vals, better, valid)
+            add_row(label, label,
+                    [html.Span(fmt(v) if _ok(v) else "—", className="cmpx-pill") if i in best
+                     else (fmt(v) if _ok(v) else "—") for i, v in enumerate(vals)],
+                    ["is-best" if i in best else
+                     ("amber" if label == "Short float" and _ok(v) and v >= 10 else "")
+                     for i, v in enumerate(vals)])
+
+    cells.append(html.Div("Price & analysts", className="cmpx-group"))
+    add_row("52-week range", "52w", [_cmp_range(r) for r in rows])
+    add_row("Analysts", "analysts", [
+        f"{r.get('Rating') or '—'} · {int(r['Analysts'])}" if _ok(r.get("Analysts")) and r["Analysts"]
+        else (r.get("Rating") or "—") for r in rows])
+    eds = [_earnings_in(r.get("Earnings")) for r in rows]
+    add_row("Next earnings", "earnings", [
+        time.strftime("%b %d", time.localtime(r["Earnings"])) + f" · {ed}d" if ed is not None else "—"
+        for r, ed in zip(rows, eds)],
+        ["amber" if ed is not None and ed <= 14 else "" for ed in eds])
+
+    note = "Best in each row highlighted · Yahoo Finance"
+    if len(selected) > CMP_MAX:
+        note = f"Showing your first {CMP_MAX} of {len(selected)} picks · " + note
+    return html.Div([
+        html.Div(cells, className="cmpx", style={"--n": len(syms)}),
+        html.Div(note, className="field-hint cmpx-note"),
+    ], className="cmpx-wrap", **{"data-n": str(len(syms))})
+
+
+def _compare_snapshot(selected: list):
+    """1 pick → its key-stats snapshot; 2+ → the side-by-side financials table."""
+    if not selected:
+        return []
+    return _snapshot(selected[0]) if len(selected) == 1 else _compare_table(selected)
+
+
 def _compare_outputs(selected, xrange):
-    """(normalized fig, price fig, snapshot) for a compare panel."""
+    """(normalized fig, price fig, snapshot or comparison) for a compare panel."""
     selected = list(selected or [])
     n, p = _build_compare_charts(selected, xrange)
-    return n, p, (_snapshot(selected[0]) if len(selected) == 1 else [])
+    return n, p, _compare_snapshot(selected)
 
 
 def _build_compare_charts(selected: list, xrange=None):
@@ -2573,24 +2856,37 @@ def _sector_bars_fig(mdata: dict, key: str):
 def _treemap_fig(df: pd.DataFrame, period: str):
     pct_col = f"{period} %"
     tdf = df.copy()
-    tdf["_size"]   = pd.to_numeric(tdf.get("Market Cap"), errors="coerce").fillna(1e9).clip(lower=1e8)
-    tdf["_pct"]    = pd.to_numeric(tdf.get(pct_col), errors="coerce").fillna(0)
+    nan = pd.Series(float("nan"), index=tdf.index)
+    tdf["_size"]   = pd.to_numeric(tdf.get("Market Cap", nan), errors="coerce").fillna(1e9).clip(lower=1e8)
+    tdf["_pct"]    = pd.to_numeric(tdf.get(pct_col, nan), errors="coerce").fillna(0)
     tdf["_sector"] = tdf["Sector"].fillna("Other") if "Sector" in tdf.columns else "Watchlist"
-    span = tdf["_pct"].abs().max() or 1
-    fig = px.treemap(
-        tdf, path=["_sector", "Ticker"], values="_size", color="_pct",
-        color_continuous_scale=[[0, "#b4232f"], [0.5, "#262c38"], [1, "#16935a"]],
-        range_color=[-span, span], custom_data=["_pct", "Ticker"],
-    )
-    fig.update_traces(
-        texttemplate="<b>%{label}</b><br>%{customdata[0]:+.2f}%",
-        hovertemplate="<b>%{label}</b>  %{customdata[0]:+.2f}%<extra></extra>",
+    span = float(tdf["_pct"].abs().max()) or 1.0
+    # explicit nodes and colors (same red/grey/green steps as the Market Map): with a
+    # colorscale Plotly paints the implicit root dark and ignores root_color, and the
+    # labels are pre-formatted because px's aggregated customdata arrives as strings
+    ids, labels, parents, values, colors, texts = [], [], [], [], [], []
+    for sector, sdf in tdf.groupby("_sector", sort=False):
+        avg = _wavg(sdf["_pct"], sdf["_size"])
+        ids.append(f"S|{sector}"); labels.append(sector); parents.append(""); values.append(0)
+        colors.append(_map_color(avg, span)); texts.append(f"{avg:+.2f}%" if _ok(avg) else "")
+        # (zip, not itertuples: namedtuples rename the underscore columns)
+        for tk, size, pct in zip(sdf["Ticker"], sdf["_size"], sdf["_pct"]):
+            ids.append(f"T|{tk}"); labels.append(tk); parents.append(f"S|{sector}")
+            values.append(float(size)); colors.append(_map_color(pct, span))
+            texts.append(f"{pct:+.2f}%")
+    fig = go.Figure(go.Treemap(
+        ids=ids, labels=labels, parents=parents, values=values, branchvalues="remainder",
+        text=texts, texttemplate="<b>%{label}</b><br>%{text}",
+        hovertemplate="<b>%{label}</b>  %{text}<extra></extra>",
         textfont=dict(size=13, family=FONT, color="#ffffff"),
-        marker=dict(line=dict(color=BG, width=2)),
+        marker=dict(colors=colors, line=dict(color=SURFACE, width=2)),
         root_color=SURFACE, tiling=dict(pad=2),
-    )
+        pathbar=dict(visible=False),          # click the sector header again to zoom out
+    ))
     fig.update_layout(paper_bgcolor="rgba(0,0,0,0)", font=dict(family=FONT, color=TEXT),
-                      coloraxis_showscale=False, margin=dict(l=0, r=0, t=0, b=0))
+                      margin=dict(l=0, r=0, t=0, b=0),
+                      hoverlabel=dict(bgcolor=SURFACE, bordercolor=BORDER,
+                                      font=dict(family=FONT, size=12, color=TEXT)))
     return fig
 
 
@@ -2598,9 +2894,11 @@ def _treemap_fig(df: pd.DataFrame, period: str):
 MAP_STOPS = [(-1.0, (246, 53, 56)), (-2/3, (191, 64, 69)), (-1/3, (139, 68, 78)),
              (0.0, (65, 69, 84)), (1/3, (53, 118, 78)), (2/3, (47, 158, 79)),
              (1.0, (48, 204, 90))]
-MAP_NA_COLOR = "#2a2e39"
-MAP_HEAD_COLOR = {"S": "#0f1219", "I": "#161a22"}       # header strips
-MAP_HEAD_TEXT  = {"S": "#d5dbe5", "I": "#7d879a"}
+MAP_BG         = SURFACE        # the white card: sector header band and the gaps between tiles
+MAP_NA_COLOR   = "#a3aab8"      # no data for the period
+MAP_LINE       = MAP_BG
+MAP_HILITE     = "#ffb020"      # watchlist outline
+MAP_PAD_T      = 17             # header strip height (sector and industry), px
 
 
 def _map_color(pct, span):
@@ -2616,7 +2914,7 @@ def _map_color(pct, span):
 
 def _map_pct_span(v, d=2):
     if not _ok(v):
-        return "<span style='color:#8d96a8'>—</span>"
+        return f"<span style='color:{MUTED}'>—</span>"
     color = GREEN if v > 0 else RED if v < 0 else MUTED
     return f"<span style='color:{color}'>{v:+.{d}f}%</span>"
 
@@ -2638,67 +2936,73 @@ def _map_fig(df: pd.DataFrame, period: str, size_by: str, highlight: set):
     total = float(d["size_"].sum()) or 1.0
 
     (ids, labels, parents, values, colors, texts, hovers, fsizes, fcolors,
-     lcolors, lwidths) = ([] for _ in range(11))
+     lcolors, lwidths, fweights) = ([] for _ in range(12))
 
     def add(id_, label, parent, value, color, text, hover, fsize, fcolor="#ffffff",
-            lcolor="#0f1219", lwidth=1):
+            lcolor=MAP_LINE, lwidth=1, tmpl="%{customdata}<extra></extra>", weight=400):
         ids.append(id_); labels.append(label); parents.append(parent); values.append(value)
         colors.append(color); texts.append(text); hovers.append(hover); fsizes.append(fsize)
-        fcolors.append(fcolor); lcolors.append(lcolor); lwidths.append(lwidth)
+        fcolors.append(fcolor); lcolors.append(lcolor); lwidths.append(lwidth); tmpls.append(tmpl)
+        fweights.append(weight)
 
+    tmpls = []
     for sector, sdf in d.groupby("Sector", sort=False):
         s_avg = _wavg(sdf["pct_"], sdf["cap_"])
         up, down = int((sdf["pct_"] > 0).sum()), int((sdf["pct_"] < 0).sum())
-        add(f"S|{sector}", sector, "", 0, MAP_HEAD_COLOR["S"], f"<b>{sector.upper()}</b>",
+        # sector: large uppercase title straight on the card (FinViz layout, theme colors)
+        add(f"S|{sector}", sector.upper(), "", 0, MAP_BG, sector.upper(),
             f"<b>{sector}</b>   {_map_pct_span(s_avg)}<br>"
-            f"<span style='color:#8d96a8'>{len(sdf)} stocks · {up} up · {down} down · cap-weighted</span>",
-            10, MAP_HEAD_TEXT["S"], "#0f1219", 2)
+            f"<span style='color:{MUTED}'>{len(sdf)} stocks · {up} up · {down} down · cap-weighted</span>",
+            14, TEXT, MAP_LINE, 4, weight=600)
         for industry, idf in sdf.groupby("Industry", sort=False):
             iid = f"I|{sector}|{industry}"
             i_avg = _wavg(idf["pct_"], idf["cap_"])
-            peers = idf.sort_values("cap_", ascending=False)
-            add(iid, industry, f"S|{sector}", 0, MAP_HEAD_COLOR["I"], industry,
+            # industry: header strip colored by the industry's cap-weighted move
+            add(iid, industry.upper(), f"S|{sector}", 0, _map_color(i_avg, span), industry.upper(),
                 f"<b>{industry}</b>   {_map_pct_span(i_avg)}<br>"
-                f"<span style='color:#8d96a8'>{sector} · {len(idf)} stocks</span>",
-                8.5, MAP_HEAD_TEXT["I"])
-            peer_rows = peers.head(10)
-            for r in peers.itertuples():
+                f"<span style='color:{MUTED}'>{sector} · {len(idf)} stocks</span>",
+                10.5, "#ffffff", MAP_LINE, 2, weight=600)
+            for r in idf.sort_values("cap_", ascending=False).itertuples():
                 share = r.size_ / total
                 pct = r.pct_
-                lines = [(f"<b>{p.Ticker}</b>" if p.Ticker == r.Ticker
-                          else f"<span style='color:#c9d1dc'>{p.Ticker}</span>")
-                         + f"   {_map_pct_span(p.pct_)}" for p in peer_rows.itertuples()]
-                more = f"<br><span style='color:#5f687a'>+{len(peers) - 10} more</span>" if len(peers) > 10 else ""
-                hover = (f"<b style='font-size:15px'>{r.Ticker}</b>   "
-                         f"<span style='color:#8d96a8'>{r.Company}</span><br>"
-                         f"<span style='font-size:20px'><b>{_map_pct_span(pct)}</b></span>"
-                         f"   <span style='color:#8d96a8'>{MAP_LABEL.get(period, period)}</span><br>"
-                         f"{_price(r.Price)}   <span style='color:#8d96a8'>·  {_large(r.cap_)} market cap</span><br>"
-                         f"<br><span style='color:#5f687a;font-size:10.5px'>{industry.upper()}</span><br>"
-                         + "<br>".join(lines) + more +
-                         "<br><br><span style='color:#4f8cff'>Click to open Deep Dive →</span>")
+                # stock tiles: assets/hovercharts.js draws a 6-month chart card from this
+                # data instead of Plotly's text tooltip (hidden via an empty template)
+                meta = json.dumps({"n": r.Company if isinstance(r.Company, str) else "",
+                                   "p": _price(r.Price),
+                                   "c": round(float(pct), 2) if _ok(pct) else None,
+                                   "per": MAP_LABEL.get(period, period),
+                                   "cap": _large(r.cap_), "ind": industry or ""})
                 mine = r.Ticker in highlight
-                add(f"T|{r.Ticker}", r.Ticker, iid, r.size_, _map_color(pct, span),
-                    f"<b>{r.Ticker}</b><br>{pct:+.2f}%" if _ok(pct) else f"<b>{r.Ticker}</b>",
-                    hover, max(9, min(42, round((share ** 0.5) * 240))),
-                    "#ffffff", AMBER if mine else "#0f1219", 2.5 if mine else 1)
+                # bold ticker over a smaller change, size ratio as on FinViz (~0.55 on big
+                # tiles, ~0.78 on small). The change is the base font so Plotly's fixed
+                # 1.3em line step stays tight; Plotly shrinks the pair to fit and
+                # assets/finvizmap.js hides text that would end up unreadable
+                fs = max(9, min(40, round((share ** 0.5) * 230)))
+                ratio = 0.78 - 0.23 * min(1.0, max(0.0, (fs - 12) / 24))
+                tick = f"<span style='font-size:{fs}px'><b>{r.Ticker}</b></span>"
+                text = (tick + f"<br><span style='font-weight:500'>{pct:+.2f}%</span>"
+                        if _ok(pct) else tick)
+                add(f"T|{r.Ticker}", r.Ticker, iid, r.size_, _map_color(pct, span), text,
+                    meta, max(7, round(fs * ratio)), "#ffffff",
+                    MAP_HILITE if mine else MAP_LINE, 2.5 if mine else 1, tmpl="<extra></extra>")
 
     fig = go.Figure(go.Treemap(
         ids=ids, labels=labels, parents=parents, values=values,
         branchvalues="remainder", sort=True,
         text=texts, texttemplate="%{text}", textposition="middle center",
-        customdata=hovers, hovertemplate="%{customdata}<extra></extra>",
+        customdata=hovers, hovertemplate=tmpls,
         marker=dict(colors=colors, line=dict(color=lcolors, width=lwidths),
-                    pad=dict(t=13, l=0, r=0, b=0)),
-        textfont=dict(family=FONT, color=fcolors, size=fsizes),
+                    pad=dict(t=MAP_PAD_T, l=1, r=1, b=1)),
+        textfont=dict(family=FONT, color=fcolors, size=fsizes, weight=fweights),
         tiling=dict(pad=1),
+        root_color=MAP_BG,
         pathbar=dict(visible=False),
         maxdepth=-1,
     ))
     fig.update_layout(
-        paper_bgcolor="rgba(0,0,0,0)", font=dict(family=FONT, color=TEXT),
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", font=dict(family=FONT, color=TEXT),
         margin=dict(l=0, r=0, t=0, b=0),
-        hoverlabel=dict(bgcolor="#11151d", bordercolor="#2c3442",
+        hoverlabel=dict(bgcolor=SURFACE, bordercolor=BORDER,
                         font=dict(family=FONT, size=12.5, color=TEXT), align="left"),
     )
     return fig
@@ -2712,6 +3016,154 @@ def _map_legend(period):
         return "0%" if v == 0 else f"{v:+.1f}".replace(".0", "") + "%"
     return [html.Span(fmt(x), className="map-swatch",
                       style={"background": _map_color(x * span, span)}) for x in steps]
+
+# ── Financials comparison (Filter tab) ───────────────────────────────────────
+FIN_METRICS = [
+    # id, label, kind ("money" or "pct")
+    ("rev", "Revenue",          "money"),
+    ("ni",  "Net income",       "money"),
+    ("fcf", "Free cash flow",   "money"),
+    ("gm",  "Gross margin",     "pct"),
+    ("om",  "Operating margin", "pct"),
+    ("nm",  "Net margin",       "pct"),
+]
+FIN_MAX_COMPARE = 8
+
+
+def _fin_period_key(p: str, annual: bool):
+    """Align different fiscal calendars: a period ending in early January counts as
+    the prior calendar quarter/year (e.g. NVIDIA's late-January year end → that year)."""
+    d = pd.Timestamp(p) - pd.Timedelta(days=45)
+    return (d.year, 0) if annual else (d.year, (d.month - 1) // 3 + 1)
+
+
+def _fin_key_label(k, annual):
+    return str(k[0]) if annual else f"Q{k[1]} '{str(k[0])[2:]}"
+
+
+def _fin_metric_series(st: dict, metric: str, annual: bool) -> dict:
+    """{period key: value} for one company and one metric."""
+    inc = st.get("a_income" if annual else "q_income") or {}
+    cash = st.get("a_cash" if annual else "q_cash") or {}
+    if metric == "fcf":
+        src, vals = cash, cash.get("Free Cash Flow")
+    else:
+        src = inc
+        rev = inc.get("Total Revenue") or []
+        if metric == "rev":
+            vals = rev
+        elif metric == "ni":
+            vals = inc.get("Net Income")
+        else:
+            num = inc.get({"gm": "Gross Profit", "om": "Operating Income", "nm": "Net Income"}[metric]) or []
+            vals = [_margin_pct(n, r) for n, r in zip(num, rev)]
+            vals = [v if v is not None and abs(v) < 500 else None for v in vals]
+    out = {}
+    for p, v in zip(src.get("periods") or [], vals or []):
+        if _ok(v):
+            out[_fin_period_key(p, annual)] = v
+    return out
+
+
+def _fin_compare_fig(stmts: dict, tickers: list, metric: str, annual: bool):
+    kind = next((k for m, _l, k in FIN_METRICS if m == metric), "money")
+    label = next((l for m, l, _k in FIN_METRICS if m == metric), metric)
+    series = {t: _fin_metric_series(stmts.get(t) or {}, metric, annual) for t in tickers}
+    keys = sorted({k for ser in series.values() for k in ser})[-(5 if annual else 8):]
+    if not keys:
+        return _empty_fig("No statement data for the selected companies")
+    div, unit = _money_scale(*[list(s.values()) for s in series.values()]) if kind == "money" else (1, "%")
+    x = [_fin_key_label(k, annual) for k in keys]
+    fig = go.Figure()
+    for i, t in enumerate(tickers):
+        ys = [series[t].get(k) for k in keys]
+        ys = [None if v is None else v / div for v in ys]
+        fig.add_bar(x=x, y=ys, name=t, marker=dict(color=CHART_COLORS[i % len(CHART_COLORS)],
+                                                   cornerradius=3),
+                    hovertemplate=(f"{t}  <b>%{{y:,.1f}}%</b><extra></extra>" if kind == "pct" else
+                                   f"{t}  <b>$%{{y:,.2f}}{unit}</b><extra></extra>"))
+    _style_fig(fig, top=30)
+    fig.update_layout(barmode="group", bargap=0.25, bargroupgap=0.08, hovermode="closest",
+                      title=dict(text=f"{label} · {'annual' if annual else 'quarterly'}"
+                                      f"{'' if kind == 'pct' else f' ($' + unit + ')'}",
+                                 x=0, y=0.98, font=dict(size=12, color=MUTED)))
+    fig.update_xaxes(type="category", showspikes=False)
+    fig.update_yaxes(ticksuffix="%" if kind == "pct" else "", tickprefix="" if kind == "pct" else "$",
+                     zeroline=True, zerolinecolor=BORDER)
+    return fig
+
+
+def _ttm(st: dict, key: str, stmt: str = "q_income"):
+    """Sum of the last four reported quarters, or None if any is missing."""
+    vals = ((st.get(stmt) or {}).get(key) or [])[-4:]
+    return sum(vals) if len(vals) == 4 and all(_ok(v) for v in vals) else None
+
+
+def _first_ok(*vals):
+    return next((v for v in vals if _ok(v)), None)
+
+
+# label, getter, formatter, better ("hi" / "lo" / None)
+def _fin_rows():
+    money = lambda v: _large(v) if _ok(v) and v >= 0 else (f"-{_large(-v)}" if _ok(v) else "—")
+    pct = lambda v: f"{v:.1f}%" if _ok(v) else "—"
+    signed = lambda v: _pct(v, 1)
+    ratio = lambda v: f"{v:.1f}" if _ok(v) else "—"
+    net_cash = lambda f, st: (f.get("Cash") - f.get("Debt")
+                              if _ok(f.get("Cash")) and _ok(f.get("Debt")) else None)
+    return [
+        ("Size", None, None, None),
+        ("Market cap",       lambda f, st: f.get("Market Cap"),      money,  "hi"),
+        ("Revenue (TTM)",    lambda f, st: _ttm(st, "Total Revenue"), money, "hi"),
+        ("Net income (TTM)", lambda f, st: _ttm(st, "Net Income"),   money,  "hi"),
+        ("Growth & profitability", None, None, None),
+        ("Revenue growth (YoY)", lambda f, st: f.get("Rev Growth %"), signed, "hi"),
+        ("Gross margin",     lambda f, st: f.get("Gross Margin %"),  pct,    "hi"),
+        ("Operating margin", lambda f, st: f.get("Op Margin %"),     pct,    "hi"),
+        ("Net margin",       lambda f, st: f.get("Profit Margin %"), pct,    "hi"),
+        ("Cash & balance sheet", None, None, None),
+        # reported FCF (operating cash flow − capex); Yahoo's "freeCashflow" field is a
+        # levered estimate that can differ wildly for heavy spenders
+        ("Free cash flow (TTM)", lambda f, st: _first_ok(_ttm(st, "Free Cash Flow", "q_cash"),
+                                                         f.get("FCF")), money, "hi"),
+        ("Cash",             lambda f, st: f.get("Cash"),            money,  "hi"),
+        ("Debt",             lambda f, st: f.get("Debt"),            money,  "lo"),
+        ("Net cash",         net_cash,                               money,  "hi"),
+        ("Valuation", None, None, None),
+        ("P/E",              lambda f, st: f.get("P/E"),             ratio,  "lo"),
+        ("Forward P/E",      lambda f, st: f.get("Fwd P/E"),         ratio,  "lo"),
+        ("PEG",              lambda f, st: f.get("PEG"),             ratio,  "lo"),
+        ("EV/EBITDA",        lambda f, st: f.get("EV/EBITDA"),       ratio,  "lo"),
+        ("1Y return",        lambda f, st: f.get("1Y %"),            signed, "hi"),
+    ]
+
+
+def _fin_compare_table(fund: dict, stmts: dict, tickers: list):
+    head = html.Tr([html.Th("")] + [
+        html.Th([html.Span(className="fin-dot",
+                           style={"background": CHART_COLORS[i % len(CHART_COLORS)]}), t])
+        for i, t in enumerate(tickers)])
+    body = []
+    for label, get, fmt, better in _fin_rows():
+        if get is None:
+            body.append(html.Tr(html.Td(label, colSpan=len(tickers) + 1, className="fin-group")))
+            continue
+        vals = [get(fund.get(t) or {}, stmts.get(t) or {}) for t in tickers]
+        vals = [v if _ok(v) else None for v in vals]
+        # valuation multiples only count when positive (a negative P/E isn't "cheap")
+        cand = [v for v in vals if v is not None and (better != "lo" or label == "Debt" or v > 0)]
+        best = None
+        if len(cand) > 1 and better:
+            best = max(cand) if better == "hi" else min(cand)
+        body.append(html.Tr([html.Td(label)] + [
+            html.Td(fmt(v), className=_cx("best" if v is not None and v == best else "",
+                                          "neg" if v is not None and v < 0 and fmt is not None
+                                          and label not in ("P/E", "Forward P/E", "PEG", "EV/EBITDA")
+                                          else ""))
+            for v in vals]))
+    return html.Div(html.Table([html.Thead(head), html.Tbody(body)],
+                               className="fin-table fin-compare"), className="fin-table-wrap")
+
 
 # ── Tables ────────────────────────────────────────────────────────────────────
 # source column -> (header, kind)
@@ -2733,6 +3185,9 @@ COL_SPECS = {
     "EPS":             ("EPS",        "num"),
     "Rev Growth %":    ("Rev growth", "pct"),
     "Profit Margin %": ("Net margin", "pct"),
+    "Gross Margin %":  ("Gross margin", "pct"),
+    "Op Margin %":     ("Op margin",  "pct"),
+    "EV/EBITDA":       ("EV/EBITDA",  "num"),
     "52W High":        ("52W high",   "price"),
     "52W Low":         ("52W low",    "price"),
     "52W Pos %":       ("52W pos",    "pos"),
@@ -2748,8 +3203,9 @@ SCREENER_COLS = ["Ticker", "Company", "Price", "1D %", "1W %", "1M %", "3M %", "
                  "Rating", "Target", "Upside %", "Short %", "Earnings", "52W Pos %", "Avg Volume"]
 SECTOR_COLS   = ["Ticker", "Company", "Price", "1D %", "1M %", "1Y %", "Market Cap", "P/E",
                  "Fwd P/E", "EPS", "52W High", "52W Low", "52W Pos %", "Avg Volume"]
-ALL_US_COLS   = ["Ticker", "Company", "Price", "1D %", "1Y %", "Market Cap", "P/E", "Fwd P/E",
-                 "EPS", "52W Pos %", "Avg Volume"]
+ALL_US_COLS   = ["Ticker", "Company", "Sector", "Price", "1D %", "1W %", "1M %", "3M %", "6M %",
+                 "1Y %", "Market Cap", "P/E", "Fwd P/E", "PEG", "EPS", "Rev Growth %",
+                 "Gross Margin %", "Profit Margin %", "52W Pos %", "Avg Volume"]
 
 _FMT = {
     "price": Format(precision=2, scheme=Scheme.fixed, group=True).symbol(Symbol.yes).symbol_prefix("$"),
@@ -2796,7 +3252,7 @@ def _table_rows(df: pd.DataFrame, srcs) -> list:
                 v = float(v)
             except (TypeError, ValueError):
                 v = None
-            if v is not None and v == v:
+            if v is not None and v == v and abs(v) != float("inf"):
                 v = v / 1e9 if kind == "cap" else v / 1e6 if kind == "vol" else v
                 d[_col_id(s)] = round(v, 4)
             else:
@@ -2860,8 +3316,93 @@ app = Dash(
     external_stylesheets=[
         "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap",
     ],
+    update_title=None,          # assets/ux.js shows a progress bar instead of "Updating..."
+    meta_tags=[
+        {"name": "viewport", "content": "width=device-width, initial-scale=1"},
+        {"name": "theme-color", "content": BG},
+        {"name": "color-scheme", "content": "light"},
+        {"name": "apple-mobile-web-app-capable", "content": "yes"},
+        {"name": "apple-mobile-web-app-status-bar-style", "content": "default"},
+        {"name": "description", "content": "Personal markets dashboard and stock screener"},
+    ],
 )
 app.title = "Screener"
+_FAVICON = urllib.parse.quote(
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'>"
+    "<defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'>"
+    "<stop offset='0' stop-color='#7989a7'/><stop offset='1' stop-color='#3e5079'/></linearGradient></defs>"
+    "<rect width='32' height='32' rx='8' fill='url(#g)'/>"
+    "<path d='M7 21l6-6 4 4 8-9' fill='none' stroke='white' stroke-width='3' "
+    "stroke-linecap='round' stroke-linejoin='round'/></svg>")
+app.index_string = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+{{%metas%}}
+<title>{{%title%}}</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,{_FAVICON}">
+{{%css%}}
+</head>
+<body>
+<!-- "Fuji morning" backdrop: gradient + contour lines, parallax-scrolled by assets/scene.js -->
+<div id="bg-scene" aria-hidden="true"><div class="bg-grad"></div><div class="bg-lines"></div></div>
+{{%app_entry%}}
+<footer>
+{{%config%}}
+{{%scripts%}}
+{{%renderer%}}
+</footer>
+</body>
+</html>"""
+
+
+# ── Hover chart data (assets/hovercharts.js) ─────────────────────────────────
+_hist_fail: dict = {}         # symbol -> time of last failed lookup (avoid hammering Yahoo)
+
+
+def _history_1y_one(sym: str):
+    """1Y daily closes for one symbol. Shares the bulk cache; uses Ticker.history
+    (not yf.download) so it is safe to run alongside other callbacks' downloads."""
+    now = time.time()
+    hit = _hist_cache.get(sym)
+    if hit and now - hit[0] < HIST_CACHE_TTL:
+        return hit[1]
+    if now - _hist_fail.get(sym, 0) < 300:
+        return None
+    try:
+        h = yf.Ticker(sym).history(period="1y", auto_adjust=True)
+        ser = _clean_series(h["Close"]) if "Close" in h else None
+    except Exception as e:
+        print(f"Hover history error {sym}: {e}")
+        ser = None
+    if ser is None or len(ser) < 2:
+        _hist_fail[sym] = now
+        return None
+    _hist_cache[sym] = (now, ser)
+    return ser
+
+
+@app.server.route("/api/spark/<sym>")
+def api_spark(sym):
+    from flask import jsonify
+    sym = (sym or "").strip().upper()
+    if not _TICKER_OK.fullmatch(sym):
+        return jsonify(error="bad symbol"), 400
+    ser = _history_1y_one(sym)
+    if ser is None:
+        return jsonify(error="no data"), 404
+    ser = ser[ser.index >= ser.index[-1] - pd.DateOffset(months=6)]
+    if len(ser) < 2:
+        return jsonify(error="no data"), 404
+    first, last = float(ser.iloc[0]), float(ser.iloc[-1])
+    resp = jsonify(
+        sym=sym,
+        d=ser.index.strftime("%Y-%m-%d").tolist(),
+        c=[round(float(v), 4) for v in ser],
+        first=first, last=last, chg=(last / first - 1) * 100 if first else None,
+        hi=float(ser.max()), lo=float(ser.min()),
+    )
+    resp.headers["Cache-Control"] = "private, max-age=600"
+    return resp
 
 # ── Markets tab ───────────────────────────────────────────────────────────────
 markets_tab = html.Div([
@@ -2896,22 +3437,32 @@ markets_tab = html.Div([
 def _compare_panel(prefix, height=250, extra=None):
     return html.Div(_kids(
         _panel([
-            html.Div(id=f"div-{prefix}snapshot"),
-            html.Div("Change from start of view · dotted = S&P 500", className="chart-label"),
-            dcc.Graph(id=f"graph-{prefix}normalized", config={"displayModeBar": False}, responsive=True,
-                      style={"height": f"{height}px"},
-                      figure=_empty_fig("Select stocks to compare")),
-            html.Div("Price", className="chart-label", style={"marginTop": "8px"}),
-            dcc.Graph(id=f"graph-{prefix}price", config={"displayModeBar": False}, responsive=True,
-                      style={"height": f"{height}px"},
-                      figure=_empty_fig("Click any card to chart it")),
+            # shown until a card is picked (a clientside callback toggles .has-sel)
+            html.Div([
+                html.Div(className="cmp-empty-art", children=[html.Span(), html.Span(), html.Span()]),
+                html.Div("Nothing selected yet", className="cmp-empty-title"),
+                html.Div("Click a card for its snapshot and price chart, or several to compare "
+                         "them against the S&P 500.", className="cmp-empty-sub"),
+            ], className="cmp-empty"),
+            html.Div([
+                html.Div(id=f"div-{prefix}snapshot"),
+                html.Div("Change from start of view · dotted = S&P 500", className="chart-label"),
+                dcc.Graph(id=f"graph-{prefix}normalized", config={"displayModeBar": False}, responsive=True,
+                          style={"height": f"{height}px"},
+                          figure=_empty_fig("Select stocks to compare")),
+                html.Div("Price", className="chart-label", style={"marginTop": "8px"}),
+                dcc.Graph(id=f"graph-{prefix}price", config={"displayModeBar": False}, responsive=True,
+                          style={"height": f"{height}px"},
+                          figure=_empty_fig("Click any card to chart it")),
+            ], className="cmp-charts"),
         ], title="Compare", sub="Click cards to add or remove · drag a chart to zoom"),
         extra,
-    ), className="explore-side")
+    ), id=f"cmp-{prefix}side", className="explore-side")
 
 # ── Screener tab ──────────────────────────────────────────────────────────────
 screener_tab = html.Div([
     dcc.Store(id="store-data"),
+    dcc.Store(id="store-scr-run", data=None),    # loading a saved list re-runs the screener
     dcc.Store(id="store-selected", data=[]),
     dcc.Store(id="store-scr-xrange", data=None),
 
@@ -2924,7 +3475,7 @@ screener_tab = html.Div([
                                     placeholder="AAPL MSFT NVDA — leave blank for tickers.txt",
                                     debounce=False, **PERSIST), className="grow"),
         html.Div([html.Div("Watchlist", className="field-label"),
-                  dcc.Dropdown(id="dd-watchlist", options=watchlist_options(load_watchlists()),
+                  dcc.Dropdown(id="dd-watchlist", options=[],    # filled from store-watchlists
                                placeholder="Load a list…", clearable=True)],
                  className="field", style={"width": "220px"}),
         html.Div([html.Div("Save as", className="field-label"),
@@ -2956,12 +3507,8 @@ screener_tab = html.Div([
 
 # ── Filter tab ────────────────────────────────────────────────────────────────
 def _filter_item(fid, label, unit, yfield, col):
-    tag = None
-    if not yfield and col not in ALL_MODE_LOCAL:
-        tag = html.Span("Watchlist only", className="badge badge-blue")
     return html.Div([
-        html.Div(_kids(html.Span(label + (f"  ({unit})" if unit else "")), tag),
-                 className="field-label"),
+        html.Div(html.Span(label + (f"  ({unit})" if unit else "")), className="field-label"),
         html.Div([
             dcc.Input(id=f"f-{fid}-min", type="number", placeholder="Min", debounce=False, **PERSIST),
             dcc.Input(id=f"f-{fid}-max", type="number", placeholder="Max", debounce=False, **PERSIST),
@@ -2979,6 +3526,7 @@ def _filter_groups():
 
 filter_tab = html.Div([
     dcc.Store(id="store-flt-xrange", data=None),
+    dcc.Store(id="store-filter-autorun", data=None),
     _page_head("Stock Filter", "Screen NYSE & NASDAQ stocks by fundamentals and performance"),
     html.Div([
         _panel([
@@ -2995,12 +3543,13 @@ filter_tab = html.Div([
                                className="chip-row")],
                      className="field", style={"margin": "14px 0 6px"}),
             html.Div(className="divider"),
-            *_filter_groups(),
+            html.Div(_filter_groups(), className="filter-groups"),
             html.Div([_btn("Reset", "btn-filter-reset", "btn-ghost"),
                       _btn("Screen", "btn-filter-run", "btn-primary btn-block")],
                      style={"display": "grid", "gridTemplateColumns": "auto 1fr", "gap": "8px",
                             "marginTop": "8px"}),
-        ], title="Filters", className="filter-aside"),
+        ], title="Filters", sub="Press Enter in any box to screen", className="filter-aside",
+           **{"data-enter": "btn-filter-run"}),
 
         html.Div([
             _panel([
@@ -3017,6 +3566,20 @@ filter_tab = html.Div([
                 ], className="grid-charts"),
             ], title="Compare", sub="Tick rows in the results to chart them",
                right=_btn("Clear selection", "btn-filter-clear", "btn-ghost"), className="mb"),
+            _panel([
+                html.Div([
+                    _seg("seg-fin-metric", [{"label": l, "value": m} for m, l, _k in FIN_METRICS], "rev"),
+                    _seg("seg-fin-period", [{"label": "Annual", "value": "a"},
+                                            {"label": "Quarterly", "value": "q"}], "a"),
+                ], className="fin-controls"),
+                dcc.Loading(dcc.Graph(id="graph-filter-fin", config={"displayModeBar": False},
+                                      responsive=True, style={"height": "300px"},
+                                      figure=_empty_fig("Tick rows in the results to compare their financials")),
+                            type="dot", color=ACCENT),
+                html.Div(id="div-filter-fin-table"),
+            ], title="Financials",
+               sub=f"The rows you tick, side by side (up to {FIN_MAX_COMPARE}) · best in each row in green",
+               className="mb"),
             _panel([
                 dcc.Loading(dash_table.DataTable(
                     id="filter-table", data=[], columns=_table_columns(ALL_US_COLS),
@@ -3162,7 +3725,7 @@ themes_tab = html.Div([
     html.Div(id="div-theme-tiles", className="theme-grid mb",
              children=[html.Div(className="theme-tile", style={"height": "150px"}) for _ in THEMES]),
     _panel(dcc.Graph(id="graph-themes-chart", config={"displayModeBar": False},
-                     style={"height": "360px"}, figure=_empty_fig("Loading…")),
+                     style={"height": "390px"}, figure=_empty_fig("Loading…")),
            title="Theme performance vs S&P 500",
            sub="Equal-weight, rebalanced daily · % change from start of view · drag to zoom",
            className="mb"),
@@ -3190,6 +3753,11 @@ map_tab = html.Div(className="map-page", children=[
                                       {"label": "Watchlist", "value": "watchlist"}], "sp500"),
             _seg("seg-map-size", [{"label": "Market cap", "value": "cap"},
                                   {"label": "Equal", "value": "equal"}], "cap"),
+            # state lives in assets/hovercharts.js (localStorage); Alt toggles it too
+            html.Button([html.Span(className="tgl-switch"), "6M chart"],
+                        id="btn-map-spark", n_clicks=0, className="btn btn-toggle is-on",
+                        title="Show a 6-month price chart when hovering a stock (Alt)",
+                        **{"aria-pressed": "true"}),
             html.Button("↻", id="btn-map-refresh", n_clicks=0, title="Refresh data",
                         className="btn btn-icon"),
         ], className="map-controls"),
@@ -3258,7 +3826,7 @@ deep_tab = html.Div([
                 _panel([html.Div(id="dive-snapshot"),
                         html.Div("Price · 1 year", className="chart-label"),
                         dcc.Graph(id="graph-dive-price", config={"displayModeBar": False}, responsive=True,
-                                  style={"height": "220px"}, figure=_empty_fig(""))],
+                                  style={"height": "250px"}, figure=_empty_fig(""))],
                        title="Snapshot"),
                 _panel(html.Div(id="dive-leaders"), title="Leadership"),
                 _panel(html.Div(id="dive-filings"), title="SEC filings"),
@@ -3303,41 +3871,80 @@ learn_tab = html.Div([
 ])
 
 # ── Root layout ───────────────────────────────────────────────────────────────
-app.layout = html.Div(className="app", children=[
-    dcc.Store(id="store-watchlists", data=load_watchlists()),
-    dcc.Store(id="store-dive-request", data=None),   # ticker sent from the map to Deep Dive
-    dcc.Interval(id="interval-markets", interval=5 * 60 * 1000, n_intervals=0),
+# label, tab value, URL slug (#slug, and #deep-dive/NVDA for a company), content
+TABS = [
+    ("Markets",   "tab-markets",  "markets",   markets_tab),
+    ("Map",       "tab-map",      "map",       map_tab),
+    ("Top News",  "tab-top-news", "top-news",  top_news_tab),
+    ("Themes",    "tab-themes",   "themes",    themes_tab),
+    ("Screener",  "tab-screener", "screener",  screener_tab),
+    ("Filter",    "tab-filter",   "filter",    filter_tab),
+    ("Sectors",   "tab-sectors",  "sectors",   sectors_tab),
+    ("News",      "tab-news",     "news",      news_tab),
+    ("Analysts",  "tab-analyst",  "analysts",  analyst_tab),
+    ("Deep Dive", "tab-deep",     "deep-dive", deep_tab),
+    ("Learn",     "tab-learn",    "learn",     learn_tab),
+]
 
-    html.Header([
-        html.Div([html.Div("S", className="brand-mark"),
-                  html.Span("Screener", className="brand-name"),
-                  html.Span("Markets terminal", className="brand-sub")], className="brand"),
-        html.Div(id="div-ticker-strip", className="ticker-strip"),
-        html.Div([html.Span(className="host-dot"), f"{LOCAL_IP}:8050"], className="host"),
-    ], className="topbar"),
 
-    dcc.Tabs(
-        id="main-tabs", value="tab-markets", mobile_breakpoint=0,
-        className="app-tabs", content_className="app-content",
-        children=[
-            dcc.Tab(label=label, value=value, className="nav-tab",
-                    selected_className="nav-tab--selected", children=content)
-            for label, value, content in [
-                ("Markets",  "tab-markets",  markets_tab),
-                ("Map",      "tab-map",      map_tab),
-                ("Top News", "tab-top-news", top_news_tab),
-                ("Themes",   "tab-themes",   themes_tab),
-                ("Screener", "tab-screener", screener_tab),
-                ("Filter",   "tab-filter",   filter_tab),
-                ("Sectors",  "tab-sectors",  sectors_tab),
-                ("News",     "tab-news",     news_tab),
-                ("Analysts", "tab-analyst",  analyst_tab),
-                ("Deep Dive", "tab-deep",    deep_tab),
-                ("Learn",    "tab-learn",    learn_tab),
-            ]
-        ],
-    ),
-])
+def _search_options() -> list:
+    """Autocomplete for the global search: watchlist, theme members and the S&P 500."""
+    try:
+        sp = load_sp500()
+    except Exception:
+        sp = {}
+    names = {s: (sp.get(s) or {}).get("name") or "" for s in sp}
+    for s in list(_my_tickers()) + [m for *_x, ms in THEMES for m in ms]:
+        names.setdefault(s, "")
+    first = list(dict.fromkeys(list(_my_tickers()) + sorted(names)))
+    return [html.Option(value=s, label=names.get(s) or s) for s in first]
+
+
+def serve_layout():
+    # a function, so saved watchlists and the search list are fresh on every page load
+    return html.Div(className="app", children=[
+        dcc.Location(id="url", refresh=False),
+        dcc.Store(id="store-watchlists", data=load_watchlists()),
+        dcc.Store(id="store-dive-request", data=None),   # ticker sent to Deep Dive from elsewhere
+        dcc.Store(id="store-dive-scroll", data=None),
+        dcc.Interval(id="interval-markets", interval=5 * 60 * 1000, n_intervals=0),
+
+        html.Header([
+            html.Div([html.Div("S", className="brand-mark"),
+                      html.Span("Screener", className="brand-name"),
+                      html.Span(id="div-market-state", className="mkt-state")], className="brand"),
+            html.Div(id="div-ticker-strip", className="ticker-strip"),
+            html.Div([
+                html.Span("⌕", className="search-icon", **{"aria-hidden": "true"}),
+                dcc.Input(id="global-search", type="text", list="ticker-list", n_submit=0,
+                          placeholder="Search any ticker…", autoComplete="off",
+                          spellCheck=False, debounce=False, className="search-inp"),
+                html.Kbd("/", className="search-kbd", title="Press / or Ctrl+K to search"),
+                html.Datalist(id="ticker-list", children=_search_options()),
+            ], className="search"),
+            html.Div([html.Span(className="host-dot"), f"{LOCAL_IP}:{PORT}"], className="host",
+                     title="Open this address on your phone (same Wi-Fi)"),
+        ], className="topbar"),
+
+        dcc.Tabs(
+            id="main-tabs", value="tab-markets", mobile_breakpoint=0,
+            className="app-tabs", content_className="app-content",
+            children=[dcc.Tab(label=label, value=value, className="nav-tab",
+                              selected_className="nav-tab--selected", children=content)
+                      for label, value, _slug, content in TABS],
+        ),
+        html.Div(id="kbd-help", className="kbd-help hidden", children=[
+            html.Div("Keyboard shortcuts", className="kbd-help-title"),
+            *[html.Div([html.Span([html.Kbd(k) for k in keys]), html.Span(desc)], className="kbd-row")
+              for keys, desc in ((["/"], "Search a ticker"), (["Ctrl", "K"], "Search a ticker"),
+                                 (["["], "Previous tab"), (["]"], "Next tab"),
+                                 (["Enter"], "Run / open the focused item"),
+                                 (["?"], "Show or hide this help"), (["Esc"], "Close"))],
+        ]),
+    ])
+
+
+app.layout = serve_layout
 
 # ── Shared callback helpers ───────────────────────────────────────────────────
 def _toggle_from_click(selected, clear_prefix):
@@ -3481,6 +4088,16 @@ for _t, _s, _c in (("bubble", "store-selected", "div-bubbles"),
                    ("an-bubble", "store-an-selected", "div-an-bubbles"),
                    ("theme-bubble", "store-theme-selected", "div-theme-bubbles")):
     _register_card_select(_t, _s, _c)
+
+# compare panels show a compact hint instead of two blank charts until something is picked
+for _p, _s in (("", "store-selected"), ("sector-", "store-sector-selected"),
+               ("news-", "store-news-selected"), ("an-", "store-an-selected"),
+               ("theme-", "store-theme-selected")):
+    app.clientside_callback(
+        "function(sel) { return (sel && sel.length) ? 'explore-side has-sel' : 'explore-side'; }",
+        Output(f"cmp-{_p}side", "className"),
+        Input(_s, "data"),
+    )
 _register_rescale(["graph-normalized", "graph-price"], [True, False], "store-scr-xrange")
 _register_rescale(["graph-filter-normalized", "graph-filter-price"], [True, False], "store-flt-xrange")
 _register_rescale(["graph-sector-normalized", "graph-sector-price"], [True, False], "store-sec-xrange")
@@ -3515,16 +4132,19 @@ def _index_card(idx, info):
     Output("markets-status",      "children"),
     Output("div-ticker-strip",    "children"),
     Output("div-movers",          "children"),
+    Output("div-market-state",    "children"),
     Input("interval-markets",     "n_intervals"),
     Input("btn-markets-refresh",  "n_clicks"),
     State("store-mkt-xrange",     "data"),
 )
 def load_market_data(_ni, _nr, xrange):
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=5) as pool:
         movers_f = {k: pool.submit(fetch_movers, k)
                     for k in ("day_gainers", "day_losers", "most_actives")}
+        state_f = pool.submit(_yahoo.get_quotes, ["^GSPC"])
         mdata, hist_df = fetch_market_snapshot()
         movers = {k: f.result() for k, f in movers_f.items()}
+        spx_q = (state_f.result() or [{}])[0]
     movers_ui = [
         html.Div([html.Div(title, className="movers-title")] + [
             html.Div([
@@ -3532,7 +4152,9 @@ def load_market_data(_ni, _nr, xrange):
                           html.Span(m["Company"], className="mover-name")], className="mover-id"),
                 html.Span(_price(m["Price"]), className="mover-price"),
                 _chip(m["1D %"]),
-            ], className="mover-row") for m in movers.get(key, [])
+            ], id={"type": "mkt-stock", "ticker": m["Ticker"]}, n_clicks=0, tabIndex="0", role="button",
+               title=f"Open {m['Ticker']} in Deep Dive",
+               className="mover-row is-clickable") for m in movers.get(key, [])
         ] + ([] if movers.get(key) else [_empty("Unavailable")]))
         for key, title in (("day_gainers", "Top gainers"), ("day_losers", "Top losers"),
                            ("most_actives", "Most active"))
@@ -3554,7 +4176,25 @@ def load_market_data(_ni, _nr, xrange):
             html.Span(_fmt_idx(info.get("price"), x["symbol"]), className="strip-val"),
             html.Span(_pct(info.get("pct1d")), className=_cx("strip-chg", _tone(info.get("pct1d")))),
         ], className="strip-item"))
-    return cards, chart, mdata, f"Updated {ts}", strip, movers_ui
+    # two identical sets side by side; CSS slides the track by one set's width and loops
+    strip = html.Div([html.Div(strip, className="strip-set"),
+                      html.Div(strip, className="strip-set", **{"aria-hidden": "true"})],
+                     className="strip-track")
+    return cards, chart, mdata, f"Updated {ts}", strip, movers_ui, _market_state(spx_q)
+
+
+# Yahoo's marketState knows about holidays and half days, unlike a clock-based guess
+MARKET_STATES = {
+    "REGULAR": ("Market open", "open"), "PRE": ("Pre-market", "ext"), "PREPRE": ("Pre-market", "ext"),
+    "POST": ("After hours", "ext"), "POSTPOST": ("After hours", "ext"), "CLOSED": ("Market closed", "closed"),
+}
+
+
+def _market_state(q: dict):
+    label, tone = MARKET_STATES.get((q or {}).get("marketState") or "", (None, None))
+    if not label:
+        return None
+    return [html.Span(className=f"mkt-dot mkt-{tone}"), label]
 
 
 @app.callback(
@@ -3575,11 +4215,13 @@ def update_sector_bars(mdata, key):
     Output("status-bar",     "children"),
     Input("btn-run",         "n_clicks"),
     Input("main-tabs",       "value"),
+    Input("input-tickers",   "n_submit"),
+    Input("store-scr-run",   "data"),
     State("input-tickers",   "value"),
     State("store-data",      "data"),
     prevent_initial_call=True,
 )
-def run_screener(_, tab, ticker_input, current):
+def run_screener(_, tab, _submit, _loaded, ticker_input, current):
     trigger = callback_context.triggered[0]["prop_id"] if callback_context.triggered else ""
     # auto-load the watchlist the first time the tab is opened
     if trigger.startswith("main-tabs") and (tab != "tab-screener" or current):
@@ -3595,48 +4237,59 @@ def run_screener(_, tab, ticker_input, current):
 
 @app.callback(
     Output("store-watchlists",  "data"),
-    Output("dd-watchlist",      "options"),
     Output("list-status",       "children"),
     Output("input-tickers",     "value"),
+    Output("store-scr-run",     "data"),
     Input("btn-save-list",      "n_clicks"),
     Input("btn-delete-list",    "n_clicks"),
     Input("dd-watchlist",       "value"),
+    Input("input-list-name",    "n_submit"),
     State("input-list-name",    "value"),
     State("input-tickers",      "value"),
     State("store-watchlists",   "data"),
     prevent_initial_call=True,
 )
-def manage_watchlists(_, __, sel, name, ticker_input, lists):
+def manage_watchlists(_, __, sel, _name_submit, name, ticker_input, lists):
     ctx = callback_context
+    nothing = (no_update,) * 4
     if not ctx.triggered:
-        return no_update, no_update, no_update, no_update
+        return nothing
     trigger = ctx.triggered[0]["prop_id"]
     lists = lists or {}
     warn = lambda m: html.Span(m, className="status-warn")
-    if "btn-save-list" in trigger:
+    if "btn-save-list" in trigger or "input-list-name" in trigger:
         n = (name or "").strip()
         if not n:
-            return no_update, no_update, warn("Enter a list name to save"), no_update
+            return no_update, warn("Enter a list name to save"), no_update, no_update
         tickers = _parse_tickers(ticker_input)
         if not tickers:
-            return no_update, no_update, warn("Add some tickers first"), no_update
+            return no_update, warn("Add some tickers first"), no_update, no_update
         lists[n] = tickers
         save_watchlists(lists)
-        return lists, watchlist_options(lists), f"Saved “{n}” ({len(tickers)} tickers)", no_update
+        return lists, f"Saved “{n}” ({len(tickers)} tickers)", no_update, no_update
     if "btn-delete-list" in trigger:
         if not sel or sel == "__default__":
-            return no_update, no_update, warn("Select a saved list to delete"), no_update
+            return no_update, warn("Select a saved list to delete"), no_update, no_update
         lists.pop(sel, None)
         save_watchlists(lists)
-        return lists, watchlist_options(lists), f"Deleted “{sel}”", no_update
+        return lists, f"Deleted “{sel}”", no_update, no_update
     if "dd-watchlist" in trigger:
         # a cleared dropdown (user cleared it, or its list was just deleted) loads nothing
         if not sel:
-            return no_update, no_update, no_update, no_update
+            return nothing
+        # loading a list also runs the screener on it
         if sel == "__default__":
-            return no_update, no_update, "Loaded tickers.txt", " ".join(load_tickers())
-        return no_update, no_update, f"Loaded “{sel}”", " ".join(lists.get(sel, []))
-    return no_update, no_update, no_update, no_update
+            return no_update, "Loaded tickers.txt", " ".join(load_tickers()), time.time()
+        return no_update, f"Loaded “{sel}”", " ".join(lists.get(sel, [])), time.time()
+    return nothing
+
+
+@app.callback(
+    Output("dd-watchlist", "options"),
+    Input("store-watchlists", "data"),
+)
+def watchlist_dropdown(lists):
+    return watchlist_options(lists or {})
 
 
 @app.callback(
@@ -3734,6 +4387,7 @@ def toggle_filter_universe(universe):
 @app.callback(
     *[Output(f"f-{fid}-min", "value") for fid in FILTER_IDS],
     *[Output(f"f-{fid}-max", "value") for fid in FILTER_IDS],
+    Output("store-filter-autorun", "data"),
     Input("btn-filter-reset", "n_clicks"),
     *[Input(f"btn-preset-{k}", "n_clicks") for k in FILTER_PRESETS],
     prevent_initial_call=True,
@@ -3746,7 +4400,8 @@ def apply_filter_preset(*_):
             vals = preset
     mins = [vals.get(f, (None, None))[0] for f in FILTER_IDS]
     maxs = [vals.get(f, (None, None))[1] for f in FILTER_IDS]
-    return (*mins, *maxs)
+    # a preset screens straight away; Reset only clears the boxes
+    return (*mins, *maxs, time.time() if vals else no_update)
 
 
 @app.callback(
@@ -3756,25 +4411,35 @@ def apply_filter_preset(*_):
     Output("filter-table",  "selected_row_ids"),
     Output("filter-status", "children"),
     Input("btn-filter-run", "n_clicks"),
+    Input("store-filter-autorun", "data"),
     State("filter-universe",      "value"),
     State("filter-input-tickers", "value"),
     *[State(f"f-{fid}-min", "value") for fid in FILTER_IDS],
     *[State(f"f-{fid}-max", "value") for fid in FILTER_IDS],
     prevent_initial_call=True,
 )
-def run_filter(_, universe, ticker_input, *filter_vals):
-    mins = dict(zip(FILTER_IDS, filter_vals[:len(FILTER_IDS)]))
-    maxs = dict(zip(FILTER_IDS, filter_vals[len(FILTER_IDS):]))
+def run_filter(_, _auto, universe, ticker_input, *filter_vals):
+    mins, maxs = _clean_ranges(dict(zip(FILTER_IDS, filter_vals[:len(FILTER_IDS)])),
+                               dict(zip(FILTER_IDS, filter_vals[len(FILTER_IDS):])))
     ts   = pd.Timestamp.now().strftime("%I:%M %p").lstrip("0")
     warn = lambda m: html.Span(m, className="status-warn")
+    active = [f for f in FILTER_IDS if mins[f] is not None or maxs[f] is not None]
 
     if universe == "all":
-        df = yahoo_screen(build_yahoo_operands(mins, maxs), max_results=1000)
-        if df.empty:
-            return [], no_update, [], [], warn("No results from Yahoo — loosen filters or retry")
-        df, ignored = _apply_local_filters(df, mins, maxs, skip_yahoo=True)
+        raw = yahoo_screen(build_yahoo_operands(mins, maxs), max_results=FILTER_ALL_MAX)
+        if raw.empty:
+            if _screen_error["code"]:
+                return [], no_update, [], [], warn(
+                    f"Yahoo refused the request (HTTP {_screen_error['code']}) — it rate-limits "
+                    "after heavy use; wait a few minutes and press Screen again")
+            return [], no_update, [], [], warn("No stocks match these filters — loosen them and retry")
+        total = raw.attrs.get("total") or len(raw)
+        df = _enrich_filter_rows(raw, with_perf=any(f in PERF_FILTERS for f in active))
+        df, ignored = _apply_local_filters(df, mins, maxs)
         cols = [c for c in ALL_US_COLS if c in df.columns]
-        msg = f"{len(df):,} matches · sorted by market cap · {ts}"
+        msg = f"{len(df):,} match{'es' if len(df) != 1 else ''} · sorted by market cap"
+        if total > FILTER_ALL_MAX:
+            msg += f" · checked the {FILTER_ALL_MAX:,} largest of {total:,} candidates"
     else:
         tickers = _parse_tickers(ticker_input) or load_tickers()
         rows = fetch_fundamentals(tickers)
@@ -3782,9 +4447,10 @@ def run_filter(_, universe, ticker_input, *filter_vals):
             return [], no_update, [], [], warn("No data retrieved")
         df = pd.DataFrame(rows)
         before = len(df)
-        df, ignored = _apply_local_filters(df, mins, maxs, skip_yahoo=False)
+        df, ignored = _apply_local_filters(df, mins, maxs)
         cols = [c for c in SCREENER_COLS if c in df.columns]
-        msg = f"{len(df)} of {before} passed · {ts}"
+        msg = f"{len(df)} of {before} passed"
+    msg += f" · {len(active)} filter{'s' if len(active) != 1 else ''} · {ts}"
     if ignored:
         msg += f" · not available here: {', '.join(ignored)}"
     return _table_rows(df, cols), _table_columns(cols), [], [], msg
@@ -3813,6 +4479,27 @@ def update_filter_charts(selected, xrange):
         return _empty_fig("Select rows to compare"), _empty_fig("Tick a row to chart it"), []
     return _compare_outputs(selected, xrange)
 
+@app.callback(
+    Output("graph-filter-fin",     "figure"),
+    Output("div-filter-fin-table", "children"),
+    Input("filter-table",   "selected_row_ids"),
+    Input("seg-fin-metric", "value"),
+    Input("seg-fin-period", "value"),
+    prevent_initial_call=True,
+)
+def update_filter_financials(selected, metric, period):
+    sel = list(selected or [])[:FIN_MAX_COMPARE]
+    if not sel:
+        return (_empty_fig("Tick rows in the results to compare their financials"),
+                _empty("Nothing selected yet"))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        f_stmts = {t: pool.submit(fetch_statements, t) for t in sel}
+        fund = {r["Ticker"]: r for r in fetch_fundamentals(sel)}
+        stmts = {t: f.result() for t, f in f_stmts.items()}
+    annual = (period or "a") == "a"
+    return (_fin_compare_fig(stmts, sel, metric or "rev", annual),
+            _fin_compare_table(fund, stmts, sel))
+
 # ── SECTOR CALLBACKS ──────────────────────────────────────────────────────────
 
 @app.callback(
@@ -3821,16 +4508,28 @@ def update_filter_charts(selected, xrange):
     Output("store-sector-selected", "data", allow_duplicate=True),
     Output("sector-status",     "children"),
     Input({"type": "sector-btn", "sector": ALL}, "n_clicks"),
+    Input("main-tabs", "value"),
+    State("store-sector-data", "data"),
     prevent_initial_call=True,
 )
-def run_sector_screen(_clicks):
+def run_sector_screen(_clicks, tab, current):
     ctx = callback_context
-    if not ctx.triggered or not ctx.triggered[0].get("value"):
-        return no_update, no_update, no_update, no_update
-    try:
-        sector = json.loads(ctx.triggered[0]["prop_id"].rsplit(".", 1)[0]).get("sector", "")
-    except Exception:
-        return no_update, no_update, no_update, no_update
+    none = (no_update,) * 4
+    if not ctx.triggered:
+        return none
+    trig = ctx.triggered[0]
+    if trig["prop_id"].startswith("main-tabs"):
+        # first visit: open the first sector rather than an empty page
+        if tab != "tab-sectors" or current:
+            return none
+        sector = SECTORS[0][1]
+    else:
+        if not trig.get("value"):
+            return none
+        try:
+            sector = json.loads(trig["prop_id"].rsplit(".", 1)[0]).get("sector", "")
+        except Exception:
+            return none
     if not sector:
         return no_update, no_update, no_update, no_update
     df = yahoo_screen([{"operator": "EQ", "operands": ["sector", sector]}], max_results=20)
@@ -3916,22 +4615,28 @@ def update_sector_charts(selected, xrange):
 @app.callback(
     Output("store-news-data", "data"),
     Output("news-status",     "children"),
+    Output("store-news-selected", "data", allow_duplicate=True),
     Input("main-tabs",        "value"),
     Input("btn-news-refresh", "n_clicks"),
     Input("dd-news-hours",    "value"),
     State("store-news-data",  "data"),
+    State("store-news-selected", "data"),
     prevent_initial_call=True,
 )
-def load_news(tab, _refresh, hours, current):
+def load_news(tab, _refresh, hours, current, selected):
     trigger = callback_context.triggered[0]["prop_id"] if callback_context.triggered else ""
     if trigger.startswith("main-tabs") and (tab != "tab-news" or current):
-        return no_update, no_update
+        return no_update, no_update, no_update
     force = trigger.startswith("btn-news-refresh")
     rows, n_articles = build_news_trending(int(hours or 48), force=force)
     ts = pd.Timestamp.now().strftime("%I:%M %p").lstrip("0")
     if not rows:
-        return [], html.Span(f"No tickers found in {n_articles} articles", className="status-warn")
-    return rows, f"{len(rows)} stocks from {n_articles:,} articles · {ts}"
+        return [], html.Span(f"No tickers found in {n_articles} articles", className="status-warn"), []
+    # keep only selections that still have a card in the new window
+    present = {r["Ticker"] for r in rows}
+    sel = [t for t in (selected or []) if t in present]
+    return (rows, f"{len(rows)} stocks from {n_articles:,} articles · {ts}",
+            sel if sel != (selected or []) else no_update)
 
 
 @app.callback(
@@ -4027,12 +4732,15 @@ def load_top_news(tab, _refresh, hours, current):
     return data, f"{len(data['stories'])} stories from {data['n_articles']:,} articles · {ts}"
 
 
+TOP_SHOWN = 25          # stories listed before "Show more"
+
+
 def _story_card(rank: int, s: dict, changes: dict):
     pubs = s["publishers"]
     pub_txt = ", ".join(pubs[:4]) + (f" +{len(pubs) - 4} more" if len(pubs) > 4 else "")
     tickers = [html.Span([html.Span(t, className="story-tk-sym"),
                           html.Span(_pct(changes.get(t), 1),
-                                    className=f"story-tk-chg {_tone(changes.get(t))}")
+                                    className=f"story-tk-chg {_tone(round(changes[t], 1))}")
                           if _ok(changes.get(t)) else None], className="story-tk")
                for t in s["tickers"][:5]]
     related = None
@@ -4095,7 +4803,15 @@ def render_top_news(data, topic):
     ]
 
     shown = [s for s in stories if topic in (None, "All") or s["topic"] == topic]
-    cards = [_story_card(i + 1, s, changes) for i, s in enumerate(shown[:30])]
+    cards = [_story_card(i + 1, s, changes) for i, s in enumerate(shown[:TOP_SHOWN])]
+    if len(shown) > TOP_SHOWN:
+        rest = shown[TOP_SHOWN:]
+        cards.append(html.Details([
+            html.Summary(f"Show {len(rest)} more stor{'ies' if len(rest) != 1 else 'y'}",
+                         className="show-more"),
+            html.Div([_story_card(TOP_SHOWN + i + 1, s, changes) for i, s in enumerate(rest)],
+                     className="story-list"),
+        ], className="story-rest"))
     if not cards:
         cards = [_empty(f"No {topic} stories in this window" if stories else "No stories found",
                         warn=not stories)]
@@ -4278,8 +4994,8 @@ def load_themes(tab, _r, current, xrange):
     chart, _ = _compare_figs(series, ids, xrange, default_months=3, with_price=False,
                              names=names, bench=spx)
     # 8 series: legend below the plot so it doesn't collide with the range buttons
-    chart.update_layout(legend=dict(orientation="h", x=0, xanchor="left", y=-0.08,
-                                    yanchor="top"), margin=dict(l=4, r=4, t=40, b=40))
+    chart.update_layout(legend=dict(orientation="h", x=0, xanchor="left", y=-0.14,
+                                    yanchor="top"), margin=dict(l=4, r=4, t=40, b=64))
     ts = pd.Timestamp.now().strftime("%I:%M %p").lstrip("0")
     return ({"themes": themes, "spx": spx_perf}, stocks, chart,
             f"{len(stocks)} stocks in {len(themes)} baskets · {ts}")
@@ -4290,7 +5006,7 @@ def _theme_tile(t, window, spx, active):
     rel = v - b if _ok(v) and _ok(b) else None
     src = _spark_src(t["spark"], 96, 30)
     return html.Div(
-        id={"type": "theme-tile", "theme": t["id"]}, n_clicks=0,
+        id={"type": "theme-tile", "theme": t["id"]}, n_clicks=0, tabIndex="0", role="button",
         className=_cx("theme-tile", "is-selected" if active else ""),
         children=_kids(
             html.Div([html.Span(t["name"], className="theme-name"),
@@ -4382,7 +5098,7 @@ def update_theme_bubbles(stocks, tid, selected):
             rating = html.Div(html.Div([
                 html.Span(r["Rating"], className=_cx("rating-label",
                           "up" if "Buy" in r["Rating"] else "down" if "Sell" in r["Rating"] else "flat")),
-                html.Span(f"avg {r['RatingMean']:.1f} / 5" if _ok(r.get("RatingMean")) else "",
+                html.Span(f"{r['RatingMean']:.1f}/5" if _ok(r.get("RatingMean")) else "",
                           className="stat-k"),
                 html.Span(_large(r.get("Market Cap")), className="rating-pt"),
             ], className="rating-line"), className="rating")
@@ -4420,9 +5136,10 @@ PICK_BADGE = {"themes": "badge-blue", "quality": "badge-green", "attention": "ba
     Input("btn-picks-regen", "n_clicks"),
     State("store-picks",       "data"),
     State("store-dive-ticker", "data"),
+    State("store-dive-request", "data"),
     prevent_initial_call=True,
 )
-def load_picks(tab, _regen, current, dive_ticker):
+def load_picks(tab, _regen, current, dive_ticker, pending):
     trigger = callback_context.triggered[0]["prop_id"] if callback_context.triggered else ""
     if trigger.startswith("main-tabs") and (tab != "tab-deep" or current):
         return no_update, no_update, no_update, no_update
@@ -4436,7 +5153,8 @@ def load_picks(tab, _regen, current, dive_ticker):
            f"{counts['themes']} from your themes, {counts['quality']} quality growth, "
            f"{counts['attention']} rising attention · new list every Monday, "
            f"no repeats for {PICK_COOLDOWN} weeks")
-    first = no_update if dive_ticker else picks[0]["ticker"]
+    # first visit with nothing chosen: open the top pick (unless a link/search asked for one)
+    first = no_update if dive_ticker or (pending or {}).get("ticker") else picks[0]["ticker"]
     return entry, f"{len(picks)} picks", sub, first
 
 
@@ -4449,7 +5167,7 @@ def render_picks(entry, active):
     if not entry:
         return no_update
     return [html.Div(
-        id={"type": "pick-card", "ticker": p["ticker"]}, n_clicks=0,
+        id={"type": "pick-card", "ticker": p["ticker"]}, n_clicks=0, tabIndex="0", role="button",
         className=_cx("pick-card", "is-selected" if p["ticker"] == active else ""),
         children=[
             html.Div([html.Span(p["ticker"], className="qcard-sym"),
@@ -4460,8 +5178,15 @@ def render_picks(entry, active):
         ]) for p in entry.get("picks", [])]
 
 
+def _quote_exists(sym: str) -> bool:
+    q = _yahoo.get_quotes([sym]) if sym else []
+    return bool(q) and q[0].get("regularMarketPrice") is not None
+
+
 @app.callback(
     Output("store-dive-ticker", "data"),
+    Output("dive-status", "children", allow_duplicate=True),
+    Output("dive-input", "value"),
     Input({"type": "pick-card", "ticker": ALL}, "n_clicks"),
     Input("btn-dive-go", "n_clicks"),
     Input("dive-input",  "n_submit"),
@@ -4471,17 +5196,23 @@ def render_picks(entry, active):
 def choose_dive_ticker(_cards, _go, _submit, typed):
     ctx = callback_context
     if not ctx.triggered:
-        return no_update
+        return no_update, no_update, no_update
     trig = ctx.triggered[0]
     if trig["prop_id"].startswith(("btn-dive-go", "dive-input")):
         t = (_parse_tickers(typed) or [None])[0]
-        return t or no_update
+        if not t:
+            return no_update, no_update, no_update
+        # check before storing: the ticker is remembered across visits
+        if not _quote_exists(t):
+            return no_update, html.Span(f"No quote found for “{t}”", className="status-warn"), no_update
+        return t, no_update, ""
     if not trig.get("value"):
-        return no_update
+        return no_update, no_update, no_update
     try:
-        return json.loads(trig["prop_id"].rsplit(".", 1)[0]).get("ticker") or no_update
+        return (json.loads(trig["prop_id"].rsplit(".", 1)[0]).get("ticker") or no_update,
+                no_update, no_update)
     except Exception:
-        return no_update
+        return no_update, no_update, no_update
 
 
 @app.callback(
@@ -4525,10 +5256,14 @@ def render_dive(d, picks, xrange):
     sym = d["ticker"]
     pick = next((p for p in (picks or {}).get("picks", []) if p["ticker"] == sym), None)
     theme = next((name for _i, name, _d, ms in THEMES if sym in ms), None)
+    fx = d.get("fx") or {}
     tags = _kids(
         html.Span("★ In your watchlist", className="badge badge-blue") if sym in _my_tickers() else None,
         html.Span(f"Theme: {theme}", className="badge badge-blue") if theme else None,
         html.Span(f"This week’s pick — {pick['label']}", className="badge badge-hot") if pick else None,
+        html.Span(f"Reports in {fx['currency']} · shown in USD at today’s rate", className="badge badge-flat",
+                  title=f"1 {fx['currency']} = ${fx['rate']:.6g}" if fx.get("rate") else None)
+        if fx.get("currency") else None,
     )
     meta = [x for x in (d.get("sector"), d.get("industry"), d.get("hq"),
                         f"{d['employees']:,} employees" if d.get("employees") else None) if x]
@@ -4552,12 +5287,14 @@ def render_dive(d, picks, xrange):
                          className="drivers") if drivers else _empty("Not enough reported data")
 
     hists = get_histories_1y([sym])
-    price_fig = _compare_figs(hists, [sym], xrange)[1] if sym in hists else _empty_fig("No price history")
+    price_fig = (_compare_figs(hists, [sym], xrange, default_months=12)[1] if sym in hists
+                 else _empty_fig("No price history"))
     if sym in hists:    # narrow sidebar: legend below so it clears the range buttons
-        price_fig.update_layout(legend=dict(orientation="h", x=0, xanchor="left", y=-0.12,
-                                            yanchor="top"), margin=dict(l=4, r=4, t=40, b=34))
+        price_fig.update_layout(legend=dict(orientation="h", x=0, xanchor="left", y=-0.2,
+                                            yanchor="top"), margin=dict(l=4, r=4, t=40, b=46))
     return ("", header, html.P(d.get("summary") or "No description available."), drivers_ui,
-            _history_block(d.get("wiki")), _leaders_block(d.get("officers")),
+            _history_block(d.get("wiki")),
+            _leaders_block(d.get("officers"), d.get("ir"), d.get("website")),
             _filings_block(d.get("filings")), _snapshot(sym), price_fig, _eps_fig(d))
 
 
@@ -4774,7 +5511,7 @@ def render_learn_side(progress, current):
                           className=_cx("lib-mark", "up" if l["id"] in done else "")),
                 html.Span(l["title"], className="lib-title"),
                 html.Span(f"{s[0]}/{s[1]}" if s else f"{l['minutes']}m", className="lib-meta"),
-            ], id={"type": "lesson-link", "id": l["id"]}, n_clicks=0,
+            ], id={"type": "lesson-link", "id": l["id"]}, n_clicks=0, tabIndex="0", role="button",
                 className=_cx("lib-row", "is-active" if l["id"] == cur else "")))
         lib.append(html.Div([html.Div(track, className="filter-group-title")] + rows,
                             className="lib-group"))
@@ -4818,9 +5555,8 @@ def update_map(tab, universe, period, size_by, _refresh):
     avg = _wavg(pct, caps)
     up, down = int((pct > 0).sum()), int((pct < 0).sum())
     ts = pd.Timestamp.now().strftime("%I:%M %p").lstrip("0")
-    name = "S&P 500" if universe == "sp500" else "Watchlist"
+    # (the universe — S&P 500 / Watchlist — is already shown by its toggle)
     status = [
-        html.Span(name, className="map-sum-name"),
         html.Span(_pct(avg), className=f"chip chip-{_tone(avg)}"),
         html.Span(MAP_LABEL[period], className="map-sum-muted"),
         html.Span([html.Span("▲ ", className="up"), f"{up}",
@@ -4828,9 +5564,10 @@ def update_map(tab, universe, period, size_by, _refresh):
         html.Span(f"{len(df)} stocks · {ts}", className="map-sum-muted"),
     ]
     foot = [
-        html.Span("Hover for details"),
-        html.Span("Click a stock to open its Deep Dive"),
-        html.Span("Click a sector or industry header to zoom; click it again to zoom out"),
+        html.Span(["Hover a stock for its 6-month chart · ", html.Kbd("Alt", className="foot-kbd"),
+                   " turns it on or off"]),
+        html.Span("Click it to open Deep Dive"),
+        html.Span("Click a header to zoom in or out"),
         html.Span([html.Span(className="map-key-outline"), "In your watchlist"]) if highlight else None,
     ]
     if period == "1H":
@@ -4838,18 +5575,50 @@ def update_map(tab, universe, period, size_by, _refresh):
     return fig, status, _map_legend(period), _kids(*foot)
 
 
+SEARCH_PLACEHOLDER = "Search any ticker…"
+
+
 @app.callback(
     Output("main-tabs",          "value"),
     Output("store-dive-request", "data"),
+    Output("global-search",      "value"),
+    Output("global-search",      "placeholder"),
     Input("graph-map", "clickData"),
+    Input({"type": "mkt-stock", "ticker": ALL}, "n_clicks"),
+    Input("global-search", "n_submit"),
+    State("global-search", "value"),
     prevent_initial_call=True,
 )
-def map_open_dive(click):
-    pts = (click or {}).get("points") or []
-    pid = str(pts[0].get("id", "")) if pts else ""
-    if not pid.startswith("T|"):
-        return no_update, no_update          # sector/industry click just zooms
-    return "tab-deep", {"ticker": pid[2:], "ts": time.time()}
+def open_dive_from_click(map_click, _mover_clicks, _search, typed):
+    """Map tiles, Markets mover rows and the global search open that company's Deep Dive."""
+    ctx = callback_context
+    none = (no_update,) * 4
+    if not ctx.triggered:
+        return none
+    trig = ctx.triggered[0]
+    if trig["prop_id"].startswith("graph-map"):
+        pts = (map_click or {}).get("points") or []
+        pid = str(pts[0].get("id", "")) if pts else ""
+        if not pid.startswith("T|"):
+            return none                      # sector/industry click just zooms
+        ticker = pid[2:]
+    elif trig["prop_id"].startswith("global-search"):
+        ticker = (_parse_tickers(typed) or [None])[0]
+        if not ticker:
+            return none
+        if not _quote_exists(ticker):
+            return no_update, no_update, "", f"No quote for “{ticker}” — try another"
+        return "tab-deep", {"ticker": ticker, "ts": time.time()}, "", SEARCH_PLACEHOLDER
+    else:
+        if not trig.get("value"):            # rows re-render with n_clicks=0
+            return none
+        try:
+            ticker = json.loads(trig["prop_id"].rsplit(".", 1)[0]).get("ticker")
+        except Exception:
+            return none
+    if not ticker:
+        return none
+    return "tab-deep", {"ticker": ticker, "ts": time.time()}, no_update, no_update
 
 
 # store-dive-ticker lives in the Deep Dive tab and restores its last value from
@@ -4869,6 +5638,81 @@ def apply_dive_request(tab, req):
     return req["ticker"], None
 
 
+# ── URL routing: #map, #deep-dive/NVDA … ──────────────────────────────────────
+# The hash mirrors the open tab (and the Deep Dive company), so refresh keeps your
+# place, links can be shared, and the browser's back/forward buttons move between
+# tabs. One callback owns both directions, which Dash allows for circular updates.
+_ROUTE_JS = """
+function(hash, tab, diveTicker, pending) {
+    const NU = window.dash_clientside.no_update;
+    const SLUG = __SLUGS__, TITLE = __TITLES__;
+    const TAB = {};
+    Object.keys(SLUG).forEach(k => { TAB[SLUG[k]] = k; });
+    const trig = (window.dash_clientside.callback_context.triggered || []).map(t => t.prop_id);
+    const parts = String(hash || "").replace(/^#\\/?/, "").split("/");
+    // no hash (the bare address) means the first tab
+    const want = parts[0] ? TAB[parts[0].toLowerCase()] : __HOME__;
+    const wantTicker = decodeURIComponent(parts[1] || "").toUpperCase().replace(/[^A-Z0-9.\\-=^]/g, "");
+    const setTitle = (t, sym) => {
+        document.title = (TITLE[t] || "Screener") + (t === "tab-deep" && sym ? " · " + sym : "")
+                         + (t ? " — Screener" : "");
+    };
+    const fromUrl = !trig.length || trig.some(p => p === "." || p.indexOf("url.") === 0);
+    if (fromUrl) {
+        // first load, or back/forward: the address decides the tab
+        if (!want) { setTitle(tab, diveTicker); return [NU, NU, NU]; }
+        const req = (want === "tab-deep" && wantTicker && wantTicker !== diveTicker)
+            ? {ticker: wantTicker, ts: Date.now() / 1000} : NU;
+        setTitle(want, wantTicker || diveTicker);
+        return [NU, want !== tab ? want : NU, req];
+    }
+    // a company requested from elsewhere (link, map, search) hasn't been applied yet:
+    // ignore the ticker Deep Dive restores from localStorage in the meantime
+    if (tab === "tab-deep" && pending && pending.ticker && pending.ticker !== diveTicker) {
+        return [NU, NU, NU];
+    }
+    // the app changed tab or company: write it to the address bar (a history entry)
+    let h = "#" + (SLUG[tab] || "");
+    if (tab === "tab-deep" && diveTicker) h += "/" + encodeURIComponent(diveTicker);
+    setTitle(tab, diveTicker);
+    return [h === hash ? NU : h, NU, NU];
+}
+"""
+app.clientside_callback(
+    _ROUTE_JS.replace("__SLUGS__", json.dumps({v: s for _l, v, s, _c in TABS}))
+             .replace("__TITLES__", json.dumps({v: l for l, v, _s, _c in TABS}))
+             .replace("__HOME__", json.dumps(TABS[0][1])),
+    Output("url", "hash"),
+    Output("main-tabs", "value", allow_duplicate=True),
+    Output("store-dive-request", "data", allow_duplicate=True),
+    Input("url", "hash"),
+    Input("main-tabs", "value"),
+    Input("store-dive-ticker", "data"),
+    State("store-dive-request", "data"),
+    prevent_initial_call="initial_duplicate",
+)
+
+# After an explicit pick (map tile, mover, search, pick card, "Dive in") bring the
+# company into view; a plain visit to the tab keeps you at the top with the picks.
+app.clientside_callback(
+    """
+    function(data) {
+        const w = window.__wantDiveScroll || 0;
+        if (!data || Date.now() - w > 20000) return window.dash_clientside.no_update;
+        window.__wantDiveScroll = 0;
+        setTimeout(() => {
+            const el = document.getElementById("dive-header");
+            if (el) el.scrollIntoView({behavior: "smooth", block: "start"});
+        }, 80);
+        return Date.now();
+    }
+    """,
+    Output("store-dive-scroll", "data"),
+    Input("dive-header", "children"),      # fires once the company is actually rendered
+    prevent_initial_call=True,
+)
+
+
 def _warm_caches():
     try:
         build_map_frame("sp500")
@@ -4881,7 +5725,6 @@ def _warm_caches():
 
 if __name__ == "__main__":
     threading.Thread(target=_warm_caches, daemon=True).start()
-    port = int(os.environ.get("PORT", 8050))
-    print(f"\n  Open on this machine : http://localhost:{port}")
-    print(f"  Open on phone/other  : http://{LOCAL_IP}:{port}\n")
-    app.run(debug=False, host="0.0.0.0", port=port)
+    print(f"\n  Open on this machine : http://localhost:{PORT}")
+    print(f"  Open on phone/other  : http://{LOCAL_IP}:{PORT}\n")
+    app.run(debug=False, host="0.0.0.0", port=PORT)

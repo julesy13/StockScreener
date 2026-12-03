@@ -20,13 +20,17 @@ console = Console()
 
 
 def load_tickers() -> list[str]:
+    """tickers.txt: one or more tickers per line; '#' starts a comment."""
+    out = []
     with open(TICKERS_FILE) as f:
-        return [line.strip().upper() for line in f if line.strip()]
+        for line in f:
+            for tok in line.split("#", 1)[0].replace(",", " ").split():
+                out.append(tok.strip().upper())
+    return list(dict.fromkeys(out))
 
 
 def is_stale(last_date: date) -> bool:
     today = date.today()
-    delta = today - last_date
     # skip weekends: if today is Mon/Tue the last trading day was Fri/Mon
     trading_days_back = 0
     d = today
@@ -152,7 +156,27 @@ def pct_color(val) -> str:
     return "green" if val >= 0 else "red"
 
 
-def build_table(df: pd.DataFrame) -> Table:
+# Least important first: these are hidden, in order, until the table fits the terminal.
+DROP_ORDER = ["Volume", "52W Lo", "52W Hi", "EPS", "Stale?", "PEG", "Fwd P/E", "Avg Vol",
+              "6M %", "3M %", "Margin%", "Rev Gr%", "52W Pos%", "1W %"]
+# rough rendered width of each column (header or typical value, plus padding)
+COL_WIDTH = {"Ticker": 8, "Price": 11, "Mkt Cap": 10, "52W Hi": 11, "52W Lo": 11, "52W Pos%": 10,
+             "Avg Vol": 9, "Volume": 9, "Stale?": 8}
+
+
+def fit_columns(columns: list, width: int) -> tuple[list, list]:
+    """Drop low-priority columns until the table fits `width` characters."""
+    names = [c for c, _ in columns]
+    est = lambda cols: sum(COL_WIDTH.get(c, 10) for c in cols) + 4
+    hidden = []
+    for c in DROP_ORDER:
+        if est([n for n in names if n not in hidden]) <= width:
+            break
+        hidden.append(c)
+    return [c for c in columns if c[0] not in hidden], hidden
+
+
+def build_table(df: pd.DataFrame, width: int | None = None) -> tuple[Table, list]:
     table = Table(box=box.SIMPLE_HEAVY, show_lines=False, header_style="bold cyan")
 
     columns = [
@@ -178,8 +202,11 @@ def build_table(df: pd.DataFrame) -> Table:
         ("Volume", "right"),
         ("Stale?", "center"),
     ]
+    hidden = []
+    if width:
+        columns, hidden = fit_columns(columns, width)
     for name, justify in columns:
-        table.add_column(name, justify=justify)
+        table.add_column(name, justify=justify, no_wrap=True)
 
     pct_cols = {"1D %", "1W %", "1M %", "3M %", "6M %", "1Y %"}
 
@@ -223,7 +250,7 @@ def build_table(df: pd.DataFrame) -> Table:
                 cells.append("[yellow]⚠[/yellow]" if row.get("Stale") else "")
         table.add_row(*cells)
 
-    return table
+    return table, hidden
 
 
 def main():
@@ -243,6 +270,11 @@ def main():
         nargs="+",
         metavar="TICKER",
         help="Override tickers.txt with these tickers for this run",
+    )
+    parser.add_argument(
+        "--wide",
+        action="store_true",
+        help="Show every column even if the table is wider than the terminal",
     )
     args = parser.parse_args()
 
@@ -282,7 +314,7 @@ def main():
     df.drop(columns=["Spark"], errors="ignore").to_csv(RESULTS_FILE, index=False)
     console.print(f"[dim]Exported to {RESULTS_FILE}[/dim]\n")
 
-    table = build_table(df)
+    table, hidden = build_table(df, None if args.wide else console.width)
     console.print(table)
 
     sort_dir = "asc" if ascending else "desc"
@@ -290,6 +322,9 @@ def main():
         f"[dim]Sorted by [bold]{args.sort}[/bold] ({sort_dir}) · "
         f"{len(df)} ticker(s) shown[/dim]"
     )
+    if hidden:
+        console.print(f"[dim]Hidden to fit the terminal: {', '.join(hidden)} · "
+                      f"use --wide or a wider window to see them (all columns are in results.csv)[/dim]")
 
 
 if __name__ == "__main__":
