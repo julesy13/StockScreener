@@ -20,6 +20,7 @@ import yfinance as yf
 
 from screener import load_tickers
 from lessons import LESSONS, LESSON_BY_ID, TRACKS
+import window_watch
 
 SCRIPT_DIR      = os.path.dirname(os.path.abspath(__file__))
 WATCHLISTS_FILE = os.path.join(SCRIPT_DIR, "watchlists.json")
@@ -3327,6 +3328,7 @@ app = Dash(
     ],
 )
 app.title = "Screener"
+window_watch.install(app.server)      # lets the desktop icon find and stop this server
 _FAVICON = urllib.parse.quote(
     "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'>"
     "<defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'>"

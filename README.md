@@ -20,6 +20,14 @@ python -m venv .venv
 
 ## Running the dashboard
 
+### From the desktop (Windows)
+
+Double-click **`Create desktop icon.bat`** once. It puts a **Stock Screener** icon on your desktop. Click the icon to start the dashboard and open it in its own window (Chrome, Edge, Brave or Vivaldi as the default browser; any other opens a normal tab).
+
+There is no terminal to close: the server stops about 20 seconds after you close the last dashboard window, including any on your phone. If it does not start, the error is shown and saved in `launcher.log`. Run the `.bat` again if you move the project folder.
+
+### From a terminal
+
 ```powershell
 .\.venv\Scripts\python.exe app.py
 ```
@@ -129,6 +137,7 @@ These are created as the app runs and are not committed (see `.gitignore`):
 - `analyst_cache.json`: cached analyst data
 - `weekly_picks.json`: the picks for each week
 - `watchlists.json`: watchlists saved from the dashboard
+- `launcher.log`: server output from the last start with the desktop icon
 
 ## Project layout
 
@@ -137,12 +146,15 @@ app.py         Dash dashboard
 screener.py    Command-line screener
 filters.py     Filter logic for config.json
 lessons.py     Content for the Learn tab
+launcher.pyw   Desktop icon: starts the server and opens the window
+window_watch.py  Stops that server after the last window closes
 assets/        Stylesheet and browser-side scripts:
                  ux.js          search, keyboard shortcuts, progress bar
                  scene.js       gradient background and its slow scroll
                  hovercharts.js 6-month hover charts (and the Map's Alt toggle)
                  finvizmap.js   Map headers and tile text
                  motion.js      page, card and comparison animations
+                 window.js      reports open and closed windows to the server
 docs/          README screenshots and demo GIF
 ```
 
