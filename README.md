@@ -33,11 +33,12 @@ On startup the app warms its caches in the background (analyst data, analyst hea
 | Tab | What it shows |
 |---|---|
 | **Markets** | Index and sector-ETF performance, today's movers (US stocks over $2B), and a compare chart |
+| **What Changed** | News since the last session, week or month: stocks that started or stopped matching your saved screens, big moves, rating and price target changes, and earnings in the next 14 days |
 | **Map** | A FinViz-style heatmap of the S&P 500 (or your watchlist): boxes sized by market cap, grouped by sector and industry, colored green/red by % change over 1H, 1D, 1W, 2W, 1M, 3M, 6M or 1Y. Hover a stock for its 6-month chart (press `Alt` to turn the chart off or on); click it to open its Deep Dive; click a sector or industry header to zoom |
 | **Top News** | The biggest market stories of the last 24 or 48 hours, grouped across outlets and ranked by how widely they're covered, with a market pulse, topic filter and most-mentioned stocks |
 | **Themes** | Thematic baskets (built around the AI-infrastructure watchlist) compared with the S&P 500 |
 | **Screener** | Your watchlist with fundamentals, a market map sized by market cap, and charts. Pick cards to compare them (see below) |
-| **Filter** | Filter a wider universe by fundamentals, then tick results to chart and compare them |
+| **Filter** | Filter all US stocks by sector, fundamentals and performance, save the filters as a named screen, then tick results to chart and compare them |
 | **Sectors** | Fundamentals and performance by sector |
 | **News** | Recent headlines for your tickers |
 | **Analysts** | Ratings, price targets and recent analyst actions |
@@ -129,6 +130,14 @@ These are created as the app runs and are not committed (see `.gitignore`):
 - `analyst_cache.json`: cached analyst data
 - `weekly_picks.json`: the picks for each week
 - `watchlists.json`: watchlists saved from the dashboard
+- `screens.json`: screens saved from the Filter tab
+- `history.db`: daily history for the What Changed tab (SQLite, kept for 400 days)
+
+### How the daily history works
+
+While the dashboard is open, it saves the stocks you follow (`tickers.txt` and your saved watchlists) and the matches of each saved screen. It saves when a trading session starts, every 2 hours during the session, and once after the close. Sessions when the app is closed are not saved; the page then compares with the nearest saved session and shows its date. If you change a saved screen, its comparison starts again.
+
+Some filters (margins, revenue growth, EV/EBITDA, free cash flow, debt, 1M–6M change) need extra requests to Yahoo. For these, the Filter tab checks up to the 1,500 largest companies that pass your other filters, and tells you when it left some out.
 
 ## Project layout
 
@@ -137,6 +146,9 @@ app.py         Dash dashboard
 screener.py    Command-line screener
 filters.py     Filter logic for config.json
 lessons.py     Content for the Learn tab
+screens.py     Saved screens
+history.py     Daily history (SQLite) and comparisons
+tests/         Tests on made-up data; no network needed
 assets/        Stylesheet and browser-side scripts:
                  ux.js          search, keyboard shortcuts, progress bar
                  scene.js       gradient background and its slow scroll
@@ -145,6 +157,15 @@ assets/        Stylesheet and browser-side scripts:
                  motion.js      page, card and comparison animations
 docs/          README screenshots and demo GIF
 ```
+
+## Tests
+
+```powershell
+.\.venv\Scripts\pip install pytest
+.\.venv\Scripts\python.exe -m pytest tests
+```
+
+`python tests/fake_yahoo.py` starts the dashboard on made-up data, for UI work without a connection.
 
 ## Disclaimer
 

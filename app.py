@@ -7,6 +7,7 @@ import threading
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 
 import pandas as pd
 import requests
@@ -18,6 +19,8 @@ from dash import (Dash, dcc, html, dash_table, Input, Output, State,
 from dash.dash_table.Format import Format, Scheme, Sign, Symbol
 import yfinance as yf
 
+import history
+import screens
 from screener import load_tickers
 from lessons import LESSONS, LESSON_BY_ID, TRACKS
 
@@ -157,11 +160,10 @@ _yahoo = _YahooSession()
 US_EXCHANGES = ["NMS", "NGM", "NCM", "NYQ"]   # NASDAQ tiers + NYSE
 
 
-_screen_error = {"code": None}      # last HTTP error from Yahoo's screener, if any
-
-
 def yahoo_screen(operands: list, max_results: int = 500) -> pd.DataFrame:
-    _screen_error["code"] = None
+    """US stocks matching `operands`, largest first. `.attrs` on the result: "total"
+    (matches at Yahoo), "complete" (False if a page failed) and "error" (HTTP code)."""
+    complete, error = True, None
     base = [
         {"operator": "EQ", "operands": ["region", "us"]},
         {"operator": "EQ", "operands": ["quoteType", "EQUITY"]},
@@ -184,7 +186,7 @@ def yahoo_screen(operands: list, max_results: int = 500) -> pd.DataFrame:
         try:
             resp = _yahoo.post_screener(payload)
             if not resp.ok:
-                _screen_error["code"] = resp.status_code
+                error = resp.status_code
                 print(f"Yahoo screener {resp.status_code}: {resp.text[:300]}", flush=True)
                 resp.raise_for_status()
             result = resp.json().get("finance", {}).get("result") or []
@@ -198,12 +200,16 @@ def yahoo_screen(operands: list, max_results: int = 500) -> pd.DataFrame:
                 break
         except Exception as e:
             print(f"Yahoo screener: {e}")
+            complete = False
             break
 
     if not all_quotes:
-        return pd.DataFrame()
+        out = pd.DataFrame()
+        out.attrs.update(total=total, complete=complete, error=error)
+        return out
 
-    df = pd.DataFrame(all_quotes)
+    # prices move while the pages load, so a stock can appear on two of them
+    df = pd.DataFrame(all_quotes).drop_duplicates("symbol").reset_index(drop=True)
     rename = {
         "symbol": "Ticker", "shortName": "Company",
         "regularMarketPrice": "Price", "regularMarketChangePercent": "1D %",
@@ -223,7 +229,7 @@ def yahoo_screen(operands: list, max_results: int = 500) -> pd.DataFrame:
     keep = ["Ticker", "Company", "Price", "1D %", "1Y %", "Market Cap", "P/E", "Fwd P/E",
             "EPS", "Avg Volume", "Volume", "52W High", "52W Low", "52W Pos %", "Earnings"]
     out = df[[c for c in keep if c in df.columns]].copy()
-    out.attrs["total"] = total
+    out.attrs.update(total=total, complete=complete, error=error)
     return out
 
 
@@ -235,8 +241,14 @@ FILTERS = [
     ("fpe",    "Forward P/E",     "",   "Valuation",              None,                                            1,   "Fwd P/E"),
     ("peg",    "PEG (5Y)",        "",   "Valuation",              "pegratio_5y",                                   1,   "PEG"),
     ("eps",    "EPS (TTM)",       "$",  "Valuation",              "basicepscontinuingoperations.lasttwelvemonths", 1,   "EPS"),
-    ("revgr",  "Revenue growth",  "%",  "Growth & profitability", "totalrevenues1yrgrowth.lasttwelvemonths",       1,   "Rev Growth %"),
+    ("evebitda", "EV / EBITDA",   "",   "Valuation",              None,                                            1,   "EV/EBITDA"),
+    # quarterly growth vs a year ago, the same definition as the displayed column
+    ("revgr",  "Revenue growth",  "%",  "Growth & profitability", "quarterlyrevenuegrowth.quarterly",              1,   "Rev Growth %"),
+    ("gmargin", "Gross margin",   "%",  "Growth & profitability", None,                                            1,   "Gross Margin %"),
+    ("omargin", "Operating margin", "%", "Growth & profitability", None,                                           1,   "Op Margin %"),
     ("margin", "Net margin",      "%",  "Growth & profitability", None,                                            1,   "Profit Margin %"),
+    ("fcf",    "Free cash flow",  "$M", "Cash & debt",            None,                                            1e6, "FCF"),
+    ("de",     "Debt / equity",   "%",  "Cash & debt",            None,                                            1,   "D/E %"),
     ("mcap",   "Market cap",      "$B", "Size & liquidity",       "intradaymarketcap",                             1e9, "Market Cap"),
     ("vol",    "Avg volume",      "M",  "Size & liquidity",       "avgdailyvol3m",                                 1e6, "Avg Volume"),
     ("w52",    "52-wk range position", "%", "Performance",        None,                                            1,   "52W Pos %"),
@@ -249,7 +261,11 @@ FILTER_IDS = [f[0] for f in FILTERS]
 # "All US stocks": Yahoo's screener narrows the universe first, then every range is
 # re-checked locally against the numbers shown in the table (Yahoo's own P/E and PEG
 # fields use different definitions, so its server-side cut alone lets mismatches in).
-FILTER_ALL_MAX = 750                    # largest matches (by market cap) to check
+FILTER_ALL_MAX  = 10000                 # above the number of listed US stocks: no real limit
+# Some values are not in Yahoo's screener results and need one request per stock. Stocks
+# that already failed another filter are skipped; this caps the rest so Yahoo does not block us.
+FILTER_DEEP_MAX = 1500
+FILTER_SHOW_MAX = 750                   # rows that get the display-only columns (margins...)
 YAHOO_EXACT    = {"mcap", "vol"}        # server fields that equal the displayed value
 PERF_FILTERS   = {"p1m": 21, "p3m": 63, "p6m": 126}
 
@@ -283,13 +299,14 @@ def _clean_ranges(raw_mins: dict, raw_maxs: dict):
     return mins, maxs
 
 
-def _apply_local_filters(df: pd.DataFrame, mins: dict, maxs: dict):
+def _apply_local_filters(df: pd.DataFrame, mins: dict, maxs: dict, only=None):
     """Keep rows whose displayed values fall inside every set range. A row with no
-    value for a filtered metric is dropped (it can't be shown to match)."""
+    value for a filtered metric is dropped (it can't be shown to match). `only` limits
+    the check to those filter ids."""
     mask, ignored = pd.Series(True, index=df.index), []
     for fid, label, _u, _g, _yfield, scale, col in FILTERS:
         lo, hi = mins.get(fid), maxs.get(fid)
-        if lo is None and hi is None:
+        if (lo is None and hi is None) or (only is not None and fid not in only):
             continue
         if col not in df.columns:
             ignored.append(label)
@@ -321,13 +338,12 @@ def build_yahoo_operands(mins: dict, maxs: dict) -> list:
 
 
 ENRICH_KEYS = ["Sector", "Industry", "Rev Growth %", "Profit Margin %", "Gross Margin %",
-               "Op Margin %", "PEG", "EV/EBITDA", "FCF", "Cash", "Debt"]
+               "Op Margin %", "PEG", "EV/EBITDA", "FCF", "Cash", "Debt", "D/E %"]
 
 
-def _enrich_filter_rows(df: pd.DataFrame, with_perf: bool) -> pd.DataFrame:
-    """Add profile/fundamental columns (and 1W–6M performance when asked) to screener rows."""
-    if df.empty:
-        return df
+def _add_extras(df: pd.DataFrame):
+    """Add profile and fundamental columns, one request per stock (cached).
+    Returns (df, tickers whose request failed)."""
     tickers = df["Ticker"].tolist()
     if _yahoo._s is None:
         _yahoo._init()
@@ -335,12 +351,82 @@ def _enrich_filter_rows(df: pd.DataFrame, with_perf: bool) -> pd.DataFrame:
         extras = list(pool.map(_fetch_fund_extra, tickers))
     df = df.copy()
     for k in ENRICH_KEYS:
-        df[k] = [(e or {}).get(k) for e in extras]
-    if with_perf:
-        hists = get_histories_1y(tickers)
-        for label, n in (("1W %", 5), ("1M %", 21), ("3M %", 63), ("6M %", 126)):
-            df[label] = [_pct_back(hists.get(t), n) for t in tickers]
-    return df
+        df[k] = [e.get(k) for e in extras]
+    return df, {t for t, e in zip(tickers, extras) if not e}
+
+
+def _add_perf(df: pd.DataFrame):
+    """Add 1W-6M performance columns. Returns (df, tickers without a price history)."""
+    tickers = df["Ticker"].tolist()
+    hists = get_histories_1y(tickers)
+    df = df.copy()
+    for label, n in (("1W %", 5), ("1M %", 21), ("3M %", 63), ("6M %", 126)):
+        df[label] = [_pct_back(hists.get(t), n) for t in tickers]
+    return df, {t for t in tickers if t not in hists}
+
+
+@dataclass
+class ScreenResult:
+    df: pd.DataFrame
+    total: int = 0                      # stocks looked at
+    unknown: set = field(default_factory=set)   # candidates that could not be checked
+    over_cap: int = 0                   # of those, how many were above FILTER_DEEP_MAX
+    ignored: list = field(default_factory=list)
+    complete: bool = True               # False: Yahoo did not return the whole list
+    error: int | None = None            # HTTP code, if Yahoo refused the request
+
+
+def run_screen(rules: dict, display: bool = True) -> ScreenResult:
+    """Run a screen (see screens.make_rules). `display` also loads columns that no filter
+    needs, for the results table."""
+    mins, maxs, sectors = rules["mins"], rules["maxs"], rules["sectors"]
+    active = [f for f in FILTER_IDS if f in mins or f in maxs]
+
+    if rules["universe"] == "watchlist":
+        tickers = rules["tickers"] or load_tickers()
+        df = pd.DataFrame(fetch_fundamentals(tickers))
+        if df.empty:
+            return ScreenResult(df, total=len(tickers), complete=False)
+        found = set(df["Ticker"])
+        unknown = {t for t in tickers if t not in found or not _fund_cache.get(t)}
+        if sectors:
+            df = df[df["Sector"].isin(sectors)] if "Sector" in df else df.iloc[0:0]
+        df, ignored = _apply_local_filters(df, mins, maxs)
+        return ScreenResult(df, total=len(tickers), unknown=unknown - set(df["Ticker"]),
+                            ignored=ignored)
+
+    ops = build_yahoo_operands(mins, maxs)
+    if sectors:
+        ops.append({"operator": "OR", "operands": [{"operator": "EQ", "operands": ["sector", x]}
+                                                   for x in sectors]})
+    # without filters every US stock matches: list only the largest ones
+    raw = yahoo_screen(ops, max_results=FILTER_ALL_MAX if ops or active else FILTER_SHOW_MAX)
+    res = ScreenResult(raw, total=raw.attrs["total"], complete=raw.attrs["complete"],
+                       error=raw.attrs["error"])
+    if raw.empty:
+        return res
+
+    # 1. filters on values that came with the list: free, so every candidate is checked
+    cheap = [f[0] for f in FILTERS if f[0] in active and f[6] in raw.columns]
+    df, _ = _apply_local_filters(raw, mins, maxs, only=cheap)
+    # 2. filters that need more requests: only for the stocks that are left
+    perf  = [f for f in active if f in PERF_FILTERS]
+    extra = [f for f in active if f not in cheap and f not in perf]
+    if perf or extra:
+        beyond = set(df["Ticker"].iloc[FILTER_DEEP_MAX:])
+        res.over_cap, res.unknown = len(beyond), beyond
+        df = df.iloc[:FILTER_DEEP_MAX]
+    for ids, add in ((perf, _add_perf), (extra, _add_extras)):
+        if ids and not df.empty:
+            df, failed = add(df)
+            res.unknown = res.unknown | failed
+            df, ignored = _apply_local_filters(df, mins, maxs, only=ids)
+            res.ignored += ignored
+    if display and not df.empty:
+        head, _ = _add_extras(df.iloc[:FILTER_SHOW_MAX])
+        df = pd.concat([head, df.iloc[FILTER_SHOW_MAX:]]) if len(df) > FILTER_SHOW_MAX else head
+    res.df = df
+    return res
 
 # ── Market snapshot (bulk yf.download) ───────────────────────────────────────
 def fetch_market_snapshot():
@@ -426,6 +512,8 @@ PORT     = int(os.environ.get("PORT", 8050))
 
 # ── Price history cache ──────────────────────────────────────────────────────
 HIST_CACHE_TTL = 30 * 60
+HIST_CHUNK     = 200          # symbols per bulk download
+_hist_lock     = threading.Lock()
 _hist_cache: dict = {}        # symbol -> (timestamp, pd.Series of 1Y closes)
 
 
@@ -448,14 +536,18 @@ def get_histories_1y(symbols: list) -> dict:
             out[s] = hit[1]
         else:
             missing.append(s)
-    if missing:
+    # yf.download is not safe to run twice at the same time, and a background save can
+    # overlap with a tab that loads
+    for i in range(0, len(missing), HIST_CHUNK):
+        chunk = missing[i:i + HIST_CHUNK]
         try:
-            raw = yf.download(missing, period="1y", progress=False,
-                              auto_adjust=True, threads=True)
+            with _hist_lock:
+                raw = yf.download(chunk, period="1y", progress=False,
+                                  auto_adjust=True, threads=True)
             closes = raw["Close"] if "Close" in raw else pd.DataFrame()
             if isinstance(closes, pd.Series):
-                closes = closes.to_frame(name=missing[0])
-            for s in missing:
+                closes = closes.to_frame(name=chunk[0])
+            for s in chunk:
                 if s in closes.columns:
                     ser = _clean_series(closes[s])
                     if len(ser):
@@ -1004,6 +1096,7 @@ def _fetch_fund_extra(sym: str) -> dict:
         "FCF":             _raw(fd.get("freeCashflow")),
         "Cash":            _raw(fd.get("totalCash")),
         "Debt":            _raw(fd.get("totalDebt")),
+        "D/E %":           _raw(fd.get("debtToEquity")),      # already in percent
         "Target":          _raw(fd.get("targetMeanPrice")),
         "Target Low":      _raw(fd.get("targetLowPrice")),
         "Target High":     _raw(fd.get("targetHighPrice")),
@@ -1186,6 +1279,160 @@ def fetch_movers(scr_id: str, n: int = 8, min_cap: float = 2e9) -> list:
     return [{"Ticker": q["symbol"], "Company": q.get("shortName") or "",
              "Price": q.get("regularMarketPrice"), "1D %": q.get("regularMarketChangePercent"),
              "Volume": q.get("regularMarketVolume")} for q in out[:n]]
+
+
+# ── What Changed: followed stocks and saved screens, compared over time ──────
+CHANGE_WINDOWS = {"1D": 1, "1W": 7, "1M": 30}      # label -> calendar days back
+EARNINGS_AHEAD = 14                                # days
+CHANGE_ANALYST_TTL = 3600
+_change_analyst: dict = {}                         # symbol -> (timestamp, analyst record)
+_capture_lock = threading.Lock()
+
+
+def followed_tickers() -> list:
+    """tickers.txt plus every saved watchlist."""
+    lists = load_watchlists()
+    return list(dict.fromkeys(load_tickers() + [t for ts in lists.values() for t in ts]))
+
+
+def _session_now() -> str | None:
+    """Date of the latest US trading session, from the S&P 500 quote. Yahoo knows the
+    holidays, a weekday check on this PC does not."""
+    q = _yahoo.get_quotes(["^GSPC"])
+    t = q[0].get("regularMarketTime") if q else None
+    return history.session_day(t) if t else None
+
+
+def _record_screen(day: str, name: str, rules: dict) -> bool:
+    res = run_screen(rules, display=False)
+    if not res.complete:             # a partial list would report false changes
+        print(f"History: screen '{name}' not saved, Yahoo returned a partial list")
+        return False
+    matches = res.df.to_dict("records")
+    history.save_screen_run(day, time.time(), name, screens.fingerprint(rules), matches, res.unknown)
+    return True
+
+
+def _record_new_screen(name: str, rules: dict):
+    try:
+        day = _session_now()
+        if day:
+            with _capture_lock:
+                _record_screen(day, name, rules)
+    except Exception as e:
+        print(f"History: screen '{name}': {e}")
+
+
+def capture_history(force: bool = False) -> str | None:
+    """Save today's values of followed stocks and saved screens. Returns an error text,
+    or None when all is saved (or already up to date)."""
+    with _capture_lock:
+        day = _session_now()
+        if not day:
+            return "Yahoo did not answer"
+        if not force and not history.needs_capture(history.last_capture(), day, time.time()):
+            return None
+        rows = fetch_fundamentals(followed_tickers())
+        if not rows:
+            return "Yahoo returned no quotes"
+        failed = []
+        for name, rules in screens.load_screens().items():
+            try:
+                if not _record_screen(day, name, rules):
+                    failed.append(name)
+            except Exception as e:       # one bad screen must not stop the others
+                print(f"History: screen '{name}': {e}")
+                failed.append(name)
+        history.save_snapshot(day, time.time(), rows)
+        return f"Could not run: {', '.join(failed)}" if failed else None
+
+
+def history_loop():
+    """Runs in the background for as long as the app is open."""
+    failures = 0
+    while True:
+        try:
+            # after a failed save, try again a few times even if the session is closed
+            err = capture_history(force=0 < failures <= 3)
+        except Exception as e:
+            err = str(e)
+        failures = failures + 1 if err else 0
+        if err:
+            print(f"History: {err}")
+        time.sleep(15 * 60)
+
+
+def _analyst_cached(sym: str) -> dict | None:
+    hit = _change_analyst.get(sym)
+    if hit and time.time() - hit[0] < CHANGE_ANALYST_TTL:
+        return hit[1]
+    rec = _fetch_analyst_one(sym)
+    if rec:
+        _change_analyst[sym] = (time.time(), rec)
+    return rec
+
+
+def _base_close(ser, days_back: int):
+    """(date, close) to measure a move from: the close before the latest session for one
+    day, else the last close at least `days_back` days before it."""
+    if ser is None or len(ser) < 2:
+        return None
+    old = ser.iloc[:-1]
+    if days_back > 1:
+        old = old[old.index <= ser.index[-1] - pd.Timedelta(days=days_back)]
+    return (old.index[-1], float(old.iloc[-1])) if len(old) else None
+
+
+def build_changes(window: str) -> dict:
+    """Everything the What Changed page shows, ready for JSON."""
+    back    = CHANGE_WINDOWS[window]
+    tickers = followed_tickers()
+    rows    = fetch_fundamentals(tickers)
+    hists   = get_histories_1y(tickers)
+    names   = {r["Ticker"]: r["Company"] for r in rows}
+    num     = lambda v: float(v) if _ok(v) else None
+
+    # price moves come from the price history, so they work before any snapshot exists
+    bases = {t: _base_close(hists.get(t), back) for t in tickers}
+    moves = []
+    for r in rows:
+        base = bases[r["Ticker"]]
+        chg = r["1D %"] if back == 1 else (r["Price"] / base[1] - 1) * 100 if base else None
+        if _ok(chg):
+            moves.append({"ticker": r["Ticker"], "company": r["Company"], "price": num(r["Price"]),
+                          "change": float(chg)})
+    moves.sort(key=lambda m: -abs(m["change"]))
+
+    # analyst actions carry their own date; count from the close the moves start at
+    starts = [b[0] for b in bases.values() if b]
+    since  = history.at_market_time(max(starts).strftime("%Y-%m-%d"), "16:00") if starts else None
+    actions, no_analyst = [], 0
+    if since:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for t, rec in zip(tickers, pool.map(_analyst_cached, tickers)):
+                if rec is None:
+                    no_analyst += 1
+                    continue
+                actions += [{**h, "ticker": t} for h in rec["history"] if h["t"] >= since]
+    # rating changes first, then new coverage, then target changes; newest first in each
+    rank = {"up": 0, "down": 0, "init": 1}
+    actions = [a for a in actions if a["action"] in rank or (a["ptOld"] and a["pt"] != a["ptOld"])]
+    actions.sort(key=lambda a: (rank.get(a["action"], 2), -a["t"]))
+
+    today = pd.Timestamp.now().normalize()
+    days  = lambda ts: (pd.Timestamp.fromtimestamp(ts).normalize() - today).days
+    earnings = [{"ticker": r["Ticker"], "company": r["Company"], "ts": r["Earnings"],
+                 "days": days(r["Earnings"])} for r in rows
+                if _ok(r.get("Earnings")) and 0 <= days(r["Earnings"]) <= EARNINGS_AHEAD]
+    earnings.sort(key=lambda e: e["ts"])
+
+    scr = []
+    for name, rules in sorted(screens.load_screens().items(), key=lambda kv: kv[0].lower()):
+        scr.append({"name": name, "rules": screens.describe(rules, FILTERS),
+                    "diff": history.screen_diff(name, screens.fingerprint(rules), back)})
+    return {"n": len(tickers), "loaded": len(rows), "names": names, "moves": moves,
+            "actions": actions, "no_analyst": no_analyst, "earnings": earnings, "screens": scr,
+            "consensus": history.consensus_changes(tickers, back)}
 
 
 # ── Deep dive: company profile, history, leadership, financials ──────────────
@@ -3188,6 +3435,8 @@ COL_SPECS = {
     "Gross Margin %":  ("Gross margin", "pct"),
     "Op Margin %":     ("Op margin",  "pct"),
     "EV/EBITDA":       ("EV/EBITDA",  "num"),
+    "FCF":             ("FCF",        "cap"),
+    "D/E %":           ("Debt/equity", "pos"),
     "52W High":        ("52W high",   "price"),
     "52W Low":         ("52W low",    "price"),
     "52W Pos %":       ("52W pos",    "pos"),
@@ -3205,7 +3454,10 @@ SECTOR_COLS   = ["Ticker", "Company", "Price", "1D %", "1M %", "1Y %", "Market C
                  "Fwd P/E", "EPS", "52W High", "52W Low", "52W Pos %", "Avg Volume"]
 ALL_US_COLS   = ["Ticker", "Company", "Sector", "Price", "1D %", "1W %", "1M %", "3M %", "6M %",
                  "1Y %", "Market Cap", "P/E", "Fwd P/E", "PEG", "EPS", "Rev Growth %",
-                 "Gross Margin %", "Profit Margin %", "52W Pos %", "Avg Volume"]
+                 "Gross Margin %", "Op Margin %", "Profit Margin %", "EV/EBITDA", "FCF", "D/E %",
+                 "52W Pos %", "Avg Volume"]
+WATCH_FILTER_COLS = SCREENER_COLS + ["Sector", "Gross Margin %", "Op Margin %", "EV/EBITDA",
+                                     "FCF", "D/E %"]
 
 _FMT = {
     "price": Format(precision=2, scheme=Scheme.fixed, group=True).symbol(Symbol.yes).symbol_prefix("$"),
@@ -3542,7 +3794,21 @@ filter_tab = html.Div([
                                 for k, (name, _) in FILTER_PRESETS.items()],
                                className="chip-row")],
                      className="field", style={"margin": "14px 0 6px"}),
+            html.Div([
+                html.Div("Saved screens", className="field-label"),
+                dcc.Dropdown(id="dd-screen", options=[], placeholder="Load a screen…", clearable=True),
+                html.Div([dcc.Input(id="input-screen-name", type="text", className="inp",
+                                    placeholder="Screen name"),
+                          _btn("Save", "btn-save-screen"),
+                          _btn("Delete", "btn-delete-screen", "btn-danger btn-ghost")],
+                         className="screen-save", **{"data-enter": "btn-save-screen"}),
+                html.Div(id="screen-status", className="status"),
+            ], className="field", style={"margin": "12px 0 6px"}),
             html.Div(className="divider"),
+            _field("Sectors", dcc.Dropdown(
+                id="f-sectors", multi=True, placeholder="All sectors",
+                options=[{"label": label, "value": yahoo} for label, yahoo, _ in SECTORS],
+                **PERSIST)),
             html.Div(_filter_groups(), className="filter-groups"),
             html.Div([_btn("Reset", "btn-filter-reset", "btn-ghost"),
                       _btn("Screen", "btn-filter-run", "btn-primary btn-block")],
@@ -3585,11 +3851,37 @@ filter_tab = html.Div([
                     id="filter-table", data=[], columns=_table_columns(ALL_US_COLS),
                     row_selectable="multi", selected_rows=[], selected_row_ids=[],
                     page_action="native", page_size=25,
-                    **_table_props(SCREENER_COLS),
+                    **_table_props(list(dict.fromkeys(ALL_US_COLS + WATCH_FILTER_COLS))),
                 ), type="dot", color=ACCENT),
             ], title="Results", right=html.Div(id="filter-status", className="status")),
         ]),
     ], className="filter-layout"),
+])
+
+# ── What Changed tab ──────────────────────────────────────────────────────────
+changes_tab = html.Div([
+    dcc.Store(id="store-changes", data=None),
+    _page_head("What Changed", "News about the stocks you follow and the screens you saved", [
+        dcc.Loading(html.Div(id="changes-status", className="status"), type="dot", color=ACCENT),
+        _btn("Refresh", "btn-changes-refresh"),
+    ]),
+    html.Div([
+        _field("Compare with", _seg("seg-chg-window", [
+            {"label": "Last session", "value": "1D"}, {"label": "1 week ago", "value": "1W"},
+            {"label": "1 month ago", "value": "1M"}], "1D")),
+        _field("Big move", _seg("seg-chg-move", [{"label": f"{n}%", "value": n}
+                                                 for n in (3, 5, 10)], 5)),
+    ], className="toolbar mb"),
+    html.Div(id="div-chg-kpis", className="kpi-row mb"),
+    html.Div([
+        _panel(html.Div(id="div-chg-screens"), title="Saved screens",
+               sub="Stocks that started or stopped matching"),
+        _panel(html.Div(id="div-chg-moves"), title="Big moves", sub="Stocks you follow"),
+        _panel(html.Div(id="div-chg-ratings"), title="Ratings and price targets",
+               sub="Stocks you follow"),
+        _panel(html.Div(id="div-chg-earnings"), title="Earnings soon",
+               sub=f"Next {EARNINGS_AHEAD} days"),
+    ], className="changes-grid"),
 ])
 
 # ── Sectors tab ───────────────────────────────────────────────────────────────
@@ -3874,6 +4166,7 @@ learn_tab = html.Div([
 # label, tab value, URL slug (#slug, and #deep-dive/NVDA for a company), content
 TABS = [
     ("Markets",   "tab-markets",  "markets",   markets_tab),
+    ("What Changed", "tab-changes", "what-changed", changes_tab),
     ("Map",       "tab-map",      "map",       map_tab),
     ("Top News",  "tab-top-news", "top-news",  top_news_tab),
     ("Themes",    "tab-themes",   "themes",    themes_tab),
@@ -3900,11 +4193,20 @@ def _search_options() -> list:
     return [html.Option(value=s, label=names.get(s) or s) for s in first]
 
 
+def _load_screens_safe() -> dict:
+    try:
+        return screens.load_screens()
+    except (OSError, ValueError, TypeError, AttributeError) as e:
+        print(f"Saved screens could not be read: {e}")
+        return {}
+
+
 def serve_layout():
     # a function, so saved watchlists and the search list are fresh on every page load
     return html.Div(className="app", children=[
         dcc.Location(id="url", refresh=False),
         dcc.Store(id="store-watchlists", data=load_watchlists()),
+        dcc.Store(id="store-screens", data=_load_screens_safe()),
         dcc.Store(id="store-dive-request", data=None),   # ticker sent to Deep Dive from elsewhere
         dcc.Store(id="store-dive-scroll", data=None),
         dcc.Interval(id="interval-markets", interval=5 * 60 * 1000, n_intervals=0),
@@ -4387,21 +4689,96 @@ def toggle_filter_universe(universe):
 @app.callback(
     *[Output(f"f-{fid}-min", "value") for fid in FILTER_IDS],
     *[Output(f"f-{fid}-max", "value") for fid in FILTER_IDS],
+    Output("f-sectors",            "value"),
+    Output("filter-universe",      "value"),
+    Output("filter-input-tickers", "value"),
+    Output("dd-screen",            "value"),
     Output("store-filter-autorun", "data"),
     Input("btn-filter-reset", "n_clicks"),
     *[Input(f"btn-preset-{k}", "n_clicks") for k in FILTER_PRESETS],
+    Input("dd-screen", "value"),
+    State("store-screens", "data"),
     prevent_initial_call=True,
 )
-def apply_filter_preset(*_):
+def apply_filter_preset(*args):
     trig = callback_context.triggered[0]["prop_id"] if callback_context.triggered else ""
-    vals = {}
-    for k, (_name, preset) in FILTER_PRESETS.items():
-        if trig.startswith(f"btn-preset-{k}."):
-            vals = preset
-    mins = [vals.get(f, (None, None))[0] for f in FILTER_IDS]
-    maxs = [vals.get(f, (None, None))[1] for f in FILTER_IDS]
-    # a preset screens straight away; Reset only clears the boxes
-    return (*mins, *maxs, time.time() if vals else no_update)
+    name, saved = args[-2:]
+    universe = tickers = loaded = no_update
+    mins, maxs, sectors = {}, {}, []
+    run = True                       # a preset or saved screen runs straight away
+    if trig.startswith("dd-screen"):
+        rules = (saved or {}).get(name)
+        if not rules:                # cleared, or its screen was just deleted
+            return (no_update,) * (2 * len(FILTER_IDS) + 5)
+        mins, maxs, sectors = rules["mins"], rules["maxs"], rules["sectors"]
+        universe, tickers = rules["universe"], " ".join(rules["tickers"])
+    else:
+        loaded = None                # else Save would overwrite the loaded screen with this
+        for k, (_name, preset) in FILTER_PRESETS.items():
+            if trig.startswith(f"btn-preset-{k}."):
+                mins = {f: lo for f, (lo, _hi) in preset.items()}
+                maxs = {f: hi for f, (_lo, hi) in preset.items()}
+        run = bool(mins)             # Reset only clears the boxes
+    return (*[mins.get(f) for f in FILTER_IDS], *[maxs.get(f) for f in FILTER_IDS],
+            sectors, universe, tickers, loaded, time.time() if run else no_update)
+
+
+_RULE_STATES = [State("filter-universe", "value"), State("filter-input-tickers", "value"),
+                State("f-sectors", "value"),
+                *[State(f"f-{fid}-min", "value") for fid in FILTER_IDS],
+                *[State(f"f-{fid}-max", "value") for fid in FILTER_IDS]]
+
+
+def _rules_from_form(universe, ticker_input, sectors, *vals) -> dict:
+    """The Filter tab's boxes (_RULE_STATES) as screen rules."""
+    n = len(FILTER_IDS)
+    mins, maxs = _clean_ranges(dict(zip(FILTER_IDS, vals[:n])), dict(zip(FILTER_IDS, vals[n:])))
+    return screens.make_rules(universe, _parse_tickers(ticker_input), sectors, mins, maxs)
+
+
+@app.callback(
+    Output("store-screens", "data"),
+    Output("screen-status", "children"),
+    Input("btn-save-screen",   "n_clicks"),
+    Input("btn-delete-screen", "n_clicks"),
+    State("input-screen-name", "value"),
+    State("dd-screen",         "value"),
+    *_RULE_STATES,
+    prevent_initial_call=True,
+)
+def manage_screens(_save, _delete, name, selected, *form):
+    warn = lambda m: (no_update, html.Span(m, className="status-warn"))
+    try:
+        if ctx_triggered("btn-delete-screen"):
+            if not selected:
+                return warn("Load the screen that you want to delete")
+            return screens.delete_screen(selected), f"Deleted “{selected}”"
+        # no new name: save the changes to the loaded screen
+        name = (name or "").strip() or selected
+        if not name:
+            return warn("Enter a name for the screen")
+        rules = _rules_from_form(*form)
+        if not screens.has_rules(rules):
+            return warn("Set at least one filter first")
+        saved = screens.save_screen(name, rules)
+    except (OSError, ValueError) as e:
+        print(f"Saved screens: {e}")
+        return warn("Could not read or write screens.json. Check the file")
+    # start this screen's history now, so the next session has something to compare with
+    threading.Thread(target=_record_new_screen, args=(name, rules), daemon=True).start()
+    return saved, f"Saved “{name}”. New matches will show in What Changed"
+
+
+def ctx_triggered(component_id: str) -> bool:
+    return any(t["prop_id"].startswith(component_id + ".") for t in callback_context.triggered)
+
+
+@app.callback(
+    Output("dd-screen", "options"),
+    Input("store-screens", "data"),
+)
+def screen_dropdown(saved):
+    return [{"label": n, "value": n} for n in sorted(saved or {}, key=str.lower)]
 
 
 @app.callback(
@@ -4412,48 +4789,49 @@ def apply_filter_preset(*_):
     Output("filter-status", "children"),
     Input("btn-filter-run", "n_clicks"),
     Input("store-filter-autorun", "data"),
-    State("filter-universe",      "value"),
-    State("filter-input-tickers", "value"),
-    *[State(f"f-{fid}-min", "value") for fid in FILTER_IDS],
-    *[State(f"f-{fid}-max", "value") for fid in FILTER_IDS],
+    *_RULE_STATES,
     prevent_initial_call=True,
 )
-def run_filter(_, _auto, universe, ticker_input, *filter_vals):
-    mins, maxs = _clean_ranges(dict(zip(FILTER_IDS, filter_vals[:len(FILTER_IDS)])),
-                               dict(zip(FILTER_IDS, filter_vals[len(FILTER_IDS):])))
+def run_filter(_, _auto, *form):
+    rules = _rules_from_form(*form)
     ts   = pd.Timestamp.now().strftime("%I:%M %p").lstrip("0")
-    warn = lambda m: html.Span(m, className="status-warn")
-    active = [f for f in FILTER_IDS if mins[f] is not None or maxs[f] is not None]
+    warn = lambda m: ([], no_update, [], [], html.Span(m, className="status-warn"))
+    res  = run_screen(rules)
+    df   = res.df
 
-    if universe == "all":
-        raw = yahoo_screen(build_yahoo_operands(mins, maxs), max_results=FILTER_ALL_MAX)
-        if raw.empty:
-            if _screen_error["code"]:
-                return [], no_update, [], [], warn(
-                    f"Yahoo refused the request (HTTP {_screen_error['code']}) — it rate-limits "
+    if df.empty and res.error:
+        return warn(f"Yahoo refused the request (HTTP {res.error}) — it rate-limits "
                     "after heavy use; wait a few minutes and press Screen again")
-            return [], no_update, [], [], warn("No stocks match these filters — loosen them and retry")
-        total = raw.attrs.get("total") or len(raw)
-        df = _enrich_filter_rows(raw, with_perf=any(f in PERF_FILTERS for f in active))
-        df, ignored = _apply_local_filters(df, mins, maxs)
+    if df.empty and not res.complete:
+        return warn("No data retrieved")
+    if df.empty and not res.unknown:
+        return warn("No stocks match these filters — loosen them and retry")
+    if rules["universe"] == "all":
         cols = [c for c in ALL_US_COLS if c in df.columns]
-        msg = f"{len(df):,} match{'es' if len(df) != 1 else ''} · sorted by market cap"
-        if total > FILTER_ALL_MAX:
-            msg += f" · checked the {FILTER_ALL_MAX:,} largest of {total:,} candidates"
+        if screens.has_rules(rules):
+            msg = f"{len(df):,} match{'es' if len(df) != 1 else ''} of {res.total:,} candidates"
+        else:
+            msg = f"The {len(df):,} largest of {res.total:,} stocks"
+        if len(df) > FILTER_SHOW_MAX:
+            msg += f" · margins and growth shown for the {FILTER_SHOW_MAX:,} largest"
     else:
-        tickers = _parse_tickers(ticker_input) or load_tickers()
-        rows = fetch_fundamentals(tickers)
-        if not rows:
-            return [], no_update, [], [], warn("No data retrieved")
-        df = pd.DataFrame(rows)
-        before = len(df)
-        df, ignored = _apply_local_filters(df, mins, maxs)
-        cols = [c for c in SCREENER_COLS if c in df.columns]
-        msg = f"{len(df)} of {before} passed"
-    msg += f" · {len(active)} filter{'s' if len(active) != 1 else ''} · {ts}"
-    if ignored:
-        msg += f" · not available here: {', '.join(ignored)}"
-    return _table_rows(df, cols), _table_columns(cols), [], [], msg
+        cols = [c for c in WATCH_FILTER_COLS if c in df.columns]
+        msg = f"{len(df)} of {res.total} passed"
+    n = len(set(rules["mins"]) | set(rules["maxs"])) + bool(rules["sectors"])
+    msg += f" · {n} filter{'s' if n != 1 else ''} · {ts}"
+    if res.ignored:
+        msg += f" · not available here: {', '.join(res.ignored)}"
+    # say what was not checked, so a short list never looks complete when it is not
+    gaps = []
+    if not res.complete:
+        gaps.append("Yahoo returned only part of the list")
+    if res.over_cap:
+        gaps.append(f"{res.over_cap:,} smaller companies not checked, add a market cap or "
+                    "volume filter to include them")
+    if len(res.unknown) > res.over_cap:
+        gaps.append(f"no data for {len(res.unknown) - res.over_cap:,} stocks")
+    status = [msg] + ([html.Span(" · " + " · ".join(gaps), className="status-warn")] if gaps else [])
+    return _table_rows(df, cols), _table_columns(cols) if cols else no_update, [], [], status
 
 
 @app.callback(
@@ -4966,6 +5344,156 @@ def update_an_detail(selected, mode, rows):
         arts.sort(key=lambda h: h["time"], reverse=True)
         return _headline_items(arts, sel), f"Headlines · {', '.join(sel)}"
     return _headline_items(fetch_analyst_headlines()), "Analyst headlines"
+
+
+# ── WHAT CHANGED CALLBACKS ────────────────────────────────────────────────────
+
+@app.callback(
+    Output("store-changes",  "data"),
+    Output("changes-status", "children"),
+    Input("main-tabs",           "value"),
+    Input("btn-changes-refresh", "n_clicks"),
+    Input("seg-chg-window",      "value"),
+    prevent_initial_call=True,
+)
+def load_changes(tab, _refresh, window):
+    # reloads on every visit: this page is about what is new
+    if tab != "tab-changes":
+        return no_update, no_update
+    err = None
+    try:
+        if ctx_triggered("btn-changes-refresh"):
+            for t in followed_tickers():
+                _change_analyst.pop(t, None)
+            err = capture_history(force=True)
+        data = build_changes(window or "1D")
+    except (OSError, ValueError) as e:
+        print(f"What Changed: {e}")
+        return no_update, html.Span("Could not read the saved data. See the terminal",
+                                    className="status-warn")
+    ts = pd.Timestamp.now().strftime("%I:%M %p").lstrip("0")
+    msg = [f"{data['loaded']} stocks followed · updated {ts}"]
+    gaps = [err] if err else []
+    if data["loaded"] < data["n"]:
+        gaps.append(f"no quote for {data['n'] - data['loaded']}")
+    if data["no_analyst"]:
+        gaps.append(f"no analyst data for {data['no_analyst']}")
+    if gaps:
+        msg.append(html.Span(" · " + " · ".join(gaps), className="status-warn"))
+    return data, msg
+
+
+def _day_label(day: str) -> str:
+    d = pd.Timestamp(day)
+    return f"{d:%b} {d.day}"
+
+
+def _change_row(src, ticker, company, middle=None, right=None):
+    """Clickable stock row. `src` keeps ids unique when a stock is in several lists."""
+    return html.Div([
+        html.Div([html.Span(ticker, className="mover-sym"),
+                  html.Span(company or "", className="mover-name")], className="mover-id"),
+        html.Span(middle, className="mover-price"),
+        right if right is not None else html.Span(),
+    ], id={"type": "chg-stock", "src": src, "ticker": ticker}, n_clicks=0, tabIndex="0",
+       role="button", title=f"Open {ticker} in Deep Dive", className="mover-row is-clickable")
+
+
+CHG_SHOWN = 12         # rows per list before "Show more"
+
+
+def _capped(rows: list) -> list:
+    if len(rows) <= CHG_SHOWN:
+        return rows
+    return rows[:CHG_SHOWN] + [html.Details([
+        html.Summary(f"Show {len(rows) - CHG_SHOWN} more", className="show-more"),
+        html.Div(rows[CHG_SHOWN:])], className="story-rest")]
+
+
+def _screen_block(s: dict):
+    d = s["diff"]
+    head = [html.Div(s["name"], className="chg-screen-name"), html.Div(s["rules"], className="chg-note")]
+    if d is None:
+        return html.Div(head + [html.Div("Not saved yet. The app runs it in the background; "
+                                         "press Refresh to run it now.", className="chg-note")],
+                        className="chg-screen")
+    if d["base"] is None:
+        return html.Div(head + [html.Div(f"{d['count']} matches on {_day_label(d['day'])}. "
+                                         "Changes show from the next trading session.",
+                                         className="chg-note")], className="chg-screen")
+    head.append(html.Div(f"{d['count']} matches · {_day_label(d['base'])} to {_day_label(d['day'])}",
+                         className="chg-note"))
+    entered = [_change_row(f"in|{s['name']}", r["ticker"], r["company"], _price(r["price"]),
+                           _chip(r["change"])) for r in d["entered"]]
+    left = [_change_row(f"out|{s['name']}", r["ticker"], r["company"]) for r in d["left"]]
+    body = []
+    if entered:
+        body += [html.Div(f"New ({len(entered)})", className="movers-title up"), *_capped(entered)]
+    if left:
+        body += [html.Div(f"No longer matching ({len(left)})", className="movers-title"), *_capped(left)]
+    return html.Div(head + (body or [html.Div("No change", className="chg-note")]),
+                    className="chg-screen")
+
+
+@app.callback(
+    Output("div-chg-kpis",     "children"),
+    Output("div-chg-screens",  "children"),
+    Output("div-chg-moves",    "children"),
+    Output("div-chg-ratings",  "children"),
+    Output("div-chg-earnings", "children"),
+    Input("store-changes",     "data"),
+    Input("seg-chg-move",      "value"),
+)
+def render_changes(data, min_move):
+    if data is None:
+        loading = _empty("Loading…")
+        return [], loading, loading, loading, loading
+    names, min_move = data["names"], min_move or 5
+
+    scr = [_screen_block(s) for s in data["screens"]] or _empty(
+        "No saved screens. Set filters in the Filter tab, then save them with a name.")
+    n_new = sum(len(s["diff"]["entered"]) for s in data["screens"] if s["diff"])
+
+    big = [m for m in data["moves"] if abs(m["change"]) >= min_move]
+    moves = _capped([_change_row("move", m["ticker"], m["company"], _price(m["price"]),
+                                 _chip(m["change"])) for m in big]) \
+        or _empty(f"No moves of {min_move}% or more")
+
+    cons = data["consensus"]
+    ratings = []
+    for c in cons["changes"]:
+        bits = []
+        if c["rec"]:
+            bits.append(" → ".join(RATING_LABELS.get(r, r) for r in c["rec"]))
+        if c["target"]:
+            bits.append(f"{_price(c['target'][0])} → {_price(c['target'][1])}")
+        ratings.append(_change_row("cons", c["ticker"], names.get(c["ticker"]), " · ".join(bits),
+                                   _chip(c["target"][2]) if c["target"] else None))
+    if ratings:
+        ratings = [html.Div(f"Consensus since {_day_label(cons['base'])}", className="movers-title"),
+                   *_capped(ratings)]
+    elif not cons["base"]:
+        ratings = [html.Div("Consensus changes show from the next trading session.",
+                            className="chg-note")]
+    acts = data["actions"]
+    if acts:
+        ratings += [html.Div("Analyst actions", className="movers-title chg-gap"),
+                    *_action_items(acts, show_ticker=True)]
+    ratings = ratings or _empty("No rating or target changes")
+
+    earn = [_change_row("er", e["ticker"], e["company"], _fmt_date(e["ts"]),
+                        html.Span("today" if e["days"] == 0 else f"{e['days']}d",
+                                  className="badge badge-hot")) for e in data["earnings"]] \
+        or _empty("No earnings reports soon")
+
+    kpis = [
+        _kpi("New screen matches", f"{n_new:,}", "up" if n_new else ""),
+        _kpi("Big moves", f"{len(big):,}"),
+        _kpi("Upgrades", f"{sum(a['action'] == 'up' for a in acts):,}"),
+        _kpi("Downgrades", f"{sum(a['action'] == 'down' for a in acts):,}"),
+        _kpi("Earnings soon", f"{len(data['earnings']):,}"),
+    ]
+    return kpis, scr, moves, ratings, earn
 
 
 # ── THEME CALLBACKS ───────────────────────────────────────────────────────────
@@ -5585,12 +6113,13 @@ SEARCH_PLACEHOLDER = "Search any ticker…"
     Output("global-search",      "placeholder"),
     Input("graph-map", "clickData"),
     Input({"type": "mkt-stock", "ticker": ALL}, "n_clicks"),
+    Input({"type": "chg-stock", "src": ALL, "ticker": ALL}, "n_clicks"),
     Input("global-search", "n_submit"),
     State("global-search", "value"),
     prevent_initial_call=True,
 )
-def open_dive_from_click(map_click, _mover_clicks, _search, typed):
-    """Map tiles, Markets mover rows and the global search open that company's Deep Dive."""
+def open_dive_from_click(map_click, _mover_clicks, _change_clicks, _search, typed):
+    """Map tiles, Markets and What Changed rows and the global search open that company's Deep Dive."""
     ctx = callback_context
     none = (no_update,) * 4
     if not ctx.triggered:
@@ -5721,6 +6250,7 @@ def _warm_caches():
         build_weekly_picks()          # no-op if this week's list already exists
     except Exception as e:
         print(f"Cache warm-up: {e}")
+    history_loop()                    # keeps running in this background thread
 
 
 if __name__ == "__main__":

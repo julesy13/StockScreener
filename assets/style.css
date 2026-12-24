@@ -1189,3 +1189,17 @@ a { color: inherit; }
 }
 /* compact map hover card (chart switched off): no gap above the footer */
 .spark-pop .sp-head + .sp-foot { margin-top: 12px; }
+
+/* ── What Changed ──────────────────────────────────────────────────────────── */
+.changes-grid { display: grid; gap: 16px; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+.changes-grid > .panel + .panel { margin-top: 0; }
+@media (max-width: 1000px) { .changes-grid { grid-template-columns: minmax(0, 1fr); } }
+.chg-screen { padding: 14px 0; border-top: 1px solid var(--border); }
+.chg-screen:first-child { border-top: none; padding-top: 0; }
+.chg-screen-name { font-weight: 700; font-size: 14px; }
+.chg-note { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+.chg-screen .movers-title, .chg-gap { margin-top: 12px; }
+.chg-screen .movers-title.up { color: var(--up); }
+.changes-grid .mover-row .badge { justify-self: end; }
+.filter-aside .field:has(> #f-sectors) { margin-bottom: 14px; }
+.screen-save { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 6px; margin: 8px 0 4px; }
