@@ -27,6 +27,9 @@ CREATE TABLE IF NOT EXISTS screen_matches (
     day TEXT NOT NULL, screen TEXT NOT NULL, fp TEXT NOT NULL, ticker TEXT NOT NULL,
     company TEXT, price REAL, change REAL, known INTEGER NOT NULL,
     PRIMARY KEY (day, screen, fp, ticker));
+CREATE TABLE IF NOT EXISTS analyst_actions (
+    ticker TEXT NOT NULL, t REAL NOT NULL, firm TEXT NOT NULL, action TEXT,
+    grade_to TEXT, grade_from TEXT, pt REAL, pt_old REAL, PRIMARY KEY (ticker, t, firm));
 """
 
 
@@ -104,6 +107,25 @@ def save_screen_run(day: str, ts: float, screen: str, fp: str, matches: list, un
                     (day, screen, fp))
         con.executemany("INSERT OR IGNORE INTO screen_matches VALUES (?, ?, ?, ?, ?, ?, ?, ?)", recs)
         con.execute("INSERT OR REPLACE INTO screen_runs VALUES (?, ?, ?, ?)", (day, screen, fp, ts))
+
+
+def add_analyst_actions(records: list):
+    """Collect dated analyst actions. Yahoo sometimes answers with an old copy that misses
+    the newest ones, so each action is kept once it has been seen."""
+    recs = [(r["Ticker"], h["t"], h.get("firm") or "", h.get("action"), h.get("to"), h.get("from"),
+             _val(h.get("pt")), _val(h.get("ptOld"))) for r in records for h in r["history"]]
+    with closing(_connect()) as con, con:
+        con.executemany("INSERT OR REPLACE INTO analyst_actions VALUES (?, ?, ?, ?, ?, ?, ?, ?)", recs)
+
+
+def analyst_actions(tickers: list, since: float) -> list:
+    """Collected actions from `since` on, in the same shape as the app's analyst records."""
+    want = set(tickers)
+    with closing(_connect()) as con:
+        rows = con.execute("SELECT * FROM analyst_actions WHERE t >= ? ORDER BY t DESC", (since,))
+        return [{"ticker": r["ticker"], "t": r["t"], "firm": r["firm"], "action": r["action"] or "",
+                 "to": r["grade_to"] or "", "from": r["grade_from"] or "", "pt": r["pt"],
+                 "ptOld": r["pt_old"]} for r in rows if r["ticker"] in want]
 
 
 # ── Compare ───────────────────────────────────────────────────────────────────

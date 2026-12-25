@@ -112,3 +112,47 @@ def test_partial_list_does_not_enter_history(app, yahoo):
     yahoo.fail_offset = 500
     assert "Hot" in app.capture_history()
     assert history.screen_diff("Hot", screens.fingerprint(rules({"p1y": 79})), 1) is None
+
+
+def test_old_analyst_feed_is_not_shown_as_no_changes(app, yahoo):
+    import time
+    act = {"epochGradeDate": time.time() - 40 * 86400, "firm": "X", "action": "up"}
+    yahoo.add("AAA", history=[act])
+    data = app.build_changes("1D")
+    assert data["analyst_stale"] and "ends on" in str(app.render_changes(data, 5)[3])
+    yahoo.stocks["AAA"]["history"].append({**act, "epochGradeDate": time.time() - 86400})
+    app._change_analyst.clear()
+    assert app.build_changes("1D")["analyst_stale"] is None
+
+
+def test_old_copy_from_yahoo_does_not_hide_actions(app, yahoo):
+    """Yahoo can answer with an older list than it gave a minute ago."""
+    import time
+    old = {"epochGradeDate": time.time() - 40 * 86400, "firm": "X", "action": "main"}
+    new = {"epochGradeDate": time.time() - 60, "firm": "Y", "action": "up"}
+    yahoo.add("AAA", history=[old, new])
+    assert len(app.build_changes("1D")["actions"]) == 1
+    yahoo.stocks["AAA"]["history"] = [old]
+    app._change_analyst.clear()
+    assert [a["firm"] for a in app.build_changes("1D")["actions"]] == ["Y"]
+
+
+def test_many_401s_sign_in_once(app, monkeypatch):
+    y, calls = app._YahooSession(), []
+    monkeypatch.setattr(y, "_init", lambda: (calls.append(1), setattr(y, "_crumb", "c"),
+                                             setattr(y, "_s", object())))
+    y.ready(), y.ready()
+    assert len(calls) == 1
+    gen = y._gen
+    for _ in range(16):          # a whole batch of requests got a 401
+        y._renew(gen)
+    assert len(calls) == 2
+
+
+def test_blocked_sign_in_backs_off(app, monkeypatch):
+    y, calls = app._YahooSession(), []
+    monkeypatch.setattr(app.time, "sleep", lambda s: None)
+    monkeypatch.setattr(y, "_init", lambda: calls.append(1))      # never gets a crumb
+    for _ in range(20):
+        y._renew(y._gen)
+    assert len(calls) == 3

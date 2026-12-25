@@ -28,8 +28,6 @@ class FakeResponse:
 class FakeYahoo:
     """Same methods as app._YahooSession. Change the attributes to simulate a new day
     or a failure."""
-    _s = object()
-
     def __init__(self, n=2000, market_time=None):
         self.market_time = market_time or time.time()
         self.fail_extras, self.fail_offset = set(), None
@@ -52,7 +50,7 @@ class FakeYahoo:
                 "regularMarketVolume": 2e6, "fiftyTwoWeekHigh": 120.0, "fiftyTwoWeekLow": 60.0,
                 "fiftyTwoWeekChangePercent": s["year"], "earningsTimestamp": s["earnings"]}
 
-    def _init(self):
+    def ready(self):
         pass
 
     def get_quotes(self, symbols):

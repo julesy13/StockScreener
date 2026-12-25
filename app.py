@@ -87,6 +87,35 @@ class _YahooSession:
     def __init__(self):
         self._s     = None
         self._crumb = None
+        self._lock  = threading.Lock()
+        self._gen   = 0         # number of sign-in attempts so far
+        self._fails = 0         # attempts in a row that gave no crumb
+        self._tried = 0.0
+
+    def ready(self):
+        """Sign in on first use. Tabs and background work start together, so lock it."""
+        with self._lock:
+            if self._s is None:
+                self._sign_in()
+
+    def _sign_in(self):
+        self._init()
+        self._gen  += 1
+        self._tried = time.time()
+        self._fails = 0 if self._crumb else self._fails + 1
+
+    def _renew(self, gen: int):
+        """New crumb after a 401. Many threads get the 401 together, and too many sign-ins
+        make Yahoo block us: one attempt serves all of them. After 3 failures in a row,
+        try only once a minute and let the requests fail at once."""
+        with self._lock:
+            if gen != self._gen:
+                return                       # another thread already did it
+            wait = self._tried + (5 if self._fails < 3 else 60) - time.time()
+            if wait > 0 and self._fails >= 3:
+                return
+            time.sleep(max(0, wait if self._fails else 0))
+            self._sign_in()
 
     def _init(self):
         s = requests.Session()
@@ -111,15 +140,16 @@ class _YahooSession:
         self._s = s
 
     def post_screener(self, payload: dict) -> requests.Response:
-        if self._s is None:
-            self._init()
-        params = {"crumb": self._crumb, "lang": "en-US", "region": "US"} if self._crumb else {}
+        self.ready()
+        gen = self._gen
+        crumb = self._crumb
+        params = {"crumb": crumb, "lang": "en-US", "region": "US"} if crumb else {}
         resp = self._s.post(
             "https://query1.finance.yahoo.com/v1/finance/screener",
             json=payload, params=params, timeout=15,
         )
         if resp.status_code == 401:
-            self._init()
+            self._renew(gen)
             params = {"crumb": self._crumb, "lang": "en-US", "region": "US"} if self._crumb else {}
             resp = self._s.post(
                 "https://query1.finance.yahoo.com/v1/finance/screener",
@@ -128,14 +158,14 @@ class _YahooSession:
         return resp
 
     def get_json(self, url: str, params: dict | None = None) -> dict:
-        if self._s is None:
-            self._init()
-        p = dict(params or {})
-        if self._crumb:
-            p["crumb"] = self._crumb
+        self.ready()
+        gen = self._gen
+        p, crumb = dict(params or {}), self._crumb
+        if crumb:
+            p["crumb"] = crumb
         resp = self._s.get(url, params=p, timeout=15)
         if resp.status_code == 401:
-            self._init()
+            self._renew(gen)
             if self._crumb:
                 p["crumb"] = self._crumb
             resp = self._s.get(url, params=p, timeout=15)
@@ -345,8 +375,7 @@ def _add_extras(df: pd.DataFrame):
     """Add profile and fundamental columns, one request per stock (cached).
     Returns (df, tickers whose request failed)."""
     tickers = df["Ticker"].tolist()
-    if _yahoo._s is None:
-        _yahoo._init()
+    _yahoo.ready()
     with ThreadPoolExecutor(max_workers=16) as pool:
         extras = list(pool.map(_fetch_fund_extra, tickers))
     df = df.copy()
@@ -543,7 +572,7 @@ def get_histories_1y(symbols: list) -> dict:
         try:
             with _hist_lock:
                 raw = yf.download(chunk, period="1y", progress=False,
-                                  auto_adjust=True, threads=True)
+                                  auto_adjust=True, threads=16)
             closes = raw["Close"] if "Close" in raw else pd.DataFrame()
             if isinstance(closes, pd.Series):
                 closes = closes.to_frame(name=chunk[0])
@@ -1011,8 +1040,7 @@ def load_analyst_data(force: bool = False) -> list:
                                      "1D %": q.get("regularMarketChangePercent"),
                                      "Market Cap": q.get("marketCap"),
                                      "Earnings": q.get("earningsTimestamp")}
-        if _yahoo._s is None:
-            _yahoo._init()
+        _yahoo.ready()
         with ThreadPoolExecutor(max_workers=12) as pool:
             fetched = list(pool.map(_fetch_analyst_one, list(info)))
         records = []
@@ -1132,8 +1160,7 @@ def fetch_fundamentals(symbols: list) -> list:
     if not symbols:
         return []
     quotes = {q["symbol"]: q for q in _yahoo.get_quotes(symbols)}
-    if _yahoo._s is None:
-        _yahoo._init()
+    _yahoo.ready()
     with ThreadPoolExecutor(max_workers=8) as pool:
         extras = dict(zip(symbols, pool.map(_fetch_fund_extra, symbols)))
     hists = get_histories_1y(symbols)
@@ -1285,6 +1312,7 @@ def fetch_movers(scr_id: str, n: int = 8, min_cap: float = 2e9) -> list:
 CHANGE_WINDOWS = {"1D": 1, "1W": 7, "1M": 30}      # label -> calendar days back
 EARNINGS_AHEAD = 14                                # days
 CHANGE_ANALYST_TTL = 3600
+ANALYST_STALE_DAYS = 14
 _change_analyst: dict = {}                         # symbol -> (timestamp, analyst record)
 _capture_lock = threading.Lock()
 
@@ -1343,6 +1371,7 @@ def capture_history(force: bool = False) -> str | None:
             except Exception as e:       # one bad screen must not stop the others
                 print(f"History: screen '{name}': {e}")
                 failed.append(name)
+        collect_analyst_actions(followed_tickers())
         history.save_snapshot(day, time.time(), rows)
         return f"Could not run: {', '.join(failed)}" if failed else None
 
@@ -1370,6 +1399,17 @@ def _analyst_cached(sym: str) -> dict | None:
     if rec:
         _change_analyst[sym] = (time.time(), rec)
     return rec
+
+
+def collect_analyst_actions(tickers: list) -> int:
+    """Add the latest analyst actions to the history. Returns how many stocks failed."""
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        recs = list(pool.map(_analyst_cached, tickers))
+    want = set(tickers)
+    # the Analysts tab may hold a newer copy for some of them
+    also = [r for r in _analyst["records"] if r["Ticker"] in want]
+    history.add_analyst_actions([r for r in recs if r] + also)
+    return sum(r is None for r in recs)
 
 
 def _base_close(ser, days_back: int):
@@ -1406,14 +1446,12 @@ def build_changes(window: str) -> dict:
     # analyst actions carry their own date; count from the close the moves start at
     starts = [b[0] for b in bases.values() if b]
     since  = history.at_market_time(max(starts).strftime("%Y-%m-%d"), "16:00") if starts else None
-    actions, no_analyst = [], 0
-    if since:
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            for t, rec in zip(tickers, pool.map(_analyst_cached, tickers)):
-                if rec is None:
-                    no_analyst += 1
-                    continue
-                actions += [{**h, "ticker": t} for h in rec["history"] if h["t"] >= since]
+    no_analyst = collect_analyst_actions(tickers)
+    known   = history.analyst_actions(tickers, 0)
+    newest  = known[0]["t"] if known else 0
+    actions = [a for a in known if since and a["t"] >= since]
+    # Yahoo's dated analyst feed can stop for weeks: then "none" does not mean "no changes"
+    stale = newest if newest and time.time() - newest > ANALYST_STALE_DAYS * 86400 else None
     # rating changes first, then new coverage, then target changes; newest first in each
     rank = {"up": 0, "down": 0, "init": 1}
     actions = [a for a in actions if a["action"] in rank or (a["ptOld"] and a["pt"] != a["ptOld"])]
@@ -1431,7 +1469,7 @@ def build_changes(window: str) -> dict:
         scr.append({"name": name, "rules": screens.describe(rules, FILTERS),
                     "diff": history.screen_diff(name, screens.fingerprint(rules), back)})
     return {"n": len(tickers), "loaded": len(rows), "names": names, "moves": moves,
-            "actions": actions, "no_analyst": no_analyst, "earnings": earnings, "screens": scr,
+            "actions": actions, "analyst_stale": stale, "no_analyst": no_analyst, "earnings": earnings, "screens": scr,
             "consensus": history.consensus_changes(tickers, back)}
 
 
@@ -2007,8 +2045,7 @@ def _map_meta(symbols: list) -> dict:
     meta = {s: sp[s] for s in symbols if s in sp}
     rest = [s for s in symbols if s not in meta]
     if rest:
-        if _yahoo._s is None:
-            _yahoo._init()
+        _yahoo.ready()
         with ThreadPoolExecutor(max_workers=8) as pool:
             extras = dict(zip(rest, pool.map(_fetch_fund_extra, rest)))
         for s in rest:
@@ -3878,7 +3915,7 @@ changes_tab = html.Div([
                sub="Stocks that started or stopped matching"),
         _panel(html.Div(id="div-chg-moves"), title="Big moves", sub="Stocks you follow"),
         _panel(html.Div(id="div-chg-ratings"), title="Ratings and price targets",
-               sub="Stocks you follow"),
+               sub="Stocks you follow · Yahoo can list analyst actions days or weeks late"),
         _panel(html.Div(id="div-chg-earnings"), title="Earnings soon",
                sub=f"Next {EARNINGS_AHEAD} days"),
     ], className="changes-grid"),
@@ -5479,7 +5516,13 @@ def render_changes(data, min_move):
     if acts:
         ratings += [html.Div("Analyst actions", className="movers-title chg-gap"),
                     *_action_items(acts, show_ticker=True)]
+    stale = data.get("analyst_stale")
+    if stale:
+        ratings = [*ratings, html.Div(
+            f"Yahoo's list of analyst actions ends on {_fmt_date(stale)} for your stocks. Newer "
+            "upgrades and downgrades are missing here.", className="chg-note status-warn chg-gap")]
     ratings = ratings or _empty("No rating or target changes")
+    count = lambda kind: "—" if stale else f"{sum(a['action'] == kind for a in acts):,}"
 
     earn = [_change_row("er", e["ticker"], e["company"], _fmt_date(e["ts"]),
                         html.Span("today" if e["days"] == 0 else f"{e['days']}d",
@@ -5489,8 +5532,8 @@ def render_changes(data, min_move):
     kpis = [
         _kpi("New screen matches", f"{n_new:,}", "up" if n_new else ""),
         _kpi("Big moves", f"{len(big):,}"),
-        _kpi("Upgrades", f"{sum(a['action'] == 'up' for a in acts):,}"),
-        _kpi("Downgrades", f"{sum(a['action'] == 'down' for a in acts):,}"),
+        _kpi("Upgrades", count("up")),
+        _kpi("Downgrades", count("down")),
         _kpi("Earnings soon", f"{len(data['earnings']):,}"),
     ]
     return kpis, scr, moves, ratings, earn
